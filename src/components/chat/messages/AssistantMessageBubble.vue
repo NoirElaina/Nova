@@ -24,6 +24,13 @@ const emit = defineEmits<{
 const animatingReaction = ref<'up' | 'down' | null>(null);
 const transcriptSegments = computed(() => normalizeAssistantTranscript(props.message));
 
+const interruptedNotice = computed(() => {
+  const reason = props.message.cost?.stopReason;
+  if (reason === 'cancelled') return '回答已被取消，未生成完整回复';
+  if (reason === 'interrupted') return '连接或进程中断，回合未完整结束';
+  return null;
+});
+
 const formatUsd = (value?: string) => {
   const amount = Number.parseFloat(value ?? '');
   if (!Number.isFinite(amount) || amount <= 0) return '';
@@ -71,6 +78,18 @@ const triggerReaction = (value: 'up' | 'down') => {
         :entries="entries"
         :toolSummary="message.cost?.toolSummary"
       />
+      <div
+        v-if="interruptedNotice"
+        class="turn-interrupted-notice mt-2"
+        data-testid="turn-interrupted-notice"
+      >
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"></circle>
+          <line x1="12" y1="8" x2="12" y2="12"></line>
+          <line x1="12" y1="16" x2="12.01" y2="16"></line>
+        </svg>
+        <span>{{ interruptedNotice }}</span>
+      </div>
       <div
         v-if="((message.cost?.inputTokens ?? 0) + (message.cost?.outputTokens ?? 0) > 0) || (message.tokenUsage && message.tokenUsage > 0) || (conversationTokenUsage && conversationTokenUsage > 0) || (message.cost?.turnDurationMs ?? 0) > 0"
         class="token-badge mt-2"
@@ -198,6 +217,25 @@ const triggerReaction = (value: 'up' | 'down') => {
   color: #86efac;
   border-color: rgba(34, 197, 94, 0.38);
   background: rgba(20, 83, 45, 0.32);
+}
+
+.turn-interrupted-notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  padding: 4px 9px;
+  border-radius: 6px;
+}
+
+.dark .turn-interrupted-notice {
+  color: #fcd34d;
+  background: rgba(120, 53, 15, 0.28);
+  border-color: rgba(245, 158, 11, 0.35);
 }
 
 .dark .reaction-btn.is-active-up {

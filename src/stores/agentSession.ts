@@ -50,6 +50,7 @@ export interface SessionRuntimeState {
   chatErrorInfo?: NovaErrorInfo | null;
   isCompacting: boolean;
   queuedCount: number;
+  activeTurnId: string | null;
 }
 
 export function createInitialSessionState(conversationId: string): SessionRuntimeState {
@@ -76,6 +77,7 @@ export function createInitialSessionState(conversationId: string): SessionRuntim
     chatErrorInfo: null,
     isCompacting: false,
     queuedCount: 0,
+    activeTurnId: null,
   };
 }
 
@@ -175,6 +177,7 @@ export const useAgentSessionStore = defineStore("agentSession", () => {
   function handleTurnStarted(turnId: string, convId: string) {
     turnToConversation.set(turnId, convId);
     const session = getSession(convId);
+    session.activeTurnId = turnId;
     session.isGenerating = true;
     session.queuedCount = Math.max(0, session.queuedCount - 1);
     session.currentStage = "processing";
@@ -262,16 +265,25 @@ export const useAgentSessionStore = defineStore("agentSession", () => {
     session.isGenerating = false;
     session.currentStage = "processing";
     session.cognitiveState = "idle";
-    session.assistantResponse = "";
-    session.assistantReasoning = "";
-    session.assistantSegments = [];
     for (const tool of session.toolExecutionLogs) {
       if (tool.status === "running") {
         tool.status = _stopReason === "cancelled" ? "cancelled" : "error";
       }
     }
-    if (targetId && targetId !== "__draft__") {
-      await loadConversationMessages(targetId);
+    try {
+      if (targetId && targetId !== "__draft__") {
+        await loadConversationMessages(targetId);
+      }
+    } finally {
+      // 等历史消息落到 session.messages 后再清空实时流缓冲区，避免出现一帧空白导致列表高度骤缩、滚动条上跳
+      const noNewerTurnStarted =
+        !session.isGenerating && (!session.activeTurnId || session.activeTurnId === turnId);
+      if (noNewerTurnStarted) {
+        session.assistantResponse = "";
+        session.assistantReasoning = "";
+        session.assistantSegments = [];
+        session.activeTurnId = null;
+      }
     }
   }
 
@@ -318,6 +330,7 @@ export const useAgentSessionStore = defineStore("agentSession", () => {
     session.pendingPermissionRequestId = null;
     session.currentTurnStartedAt = null;
     session.queuedCount = 0;
+    session.activeTurnId = null;
   }
 
   return {

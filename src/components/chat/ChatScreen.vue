@@ -427,16 +427,24 @@ onBeforeUnmount(() => {
 // 禁止在每个 token 上 virtualizer.measure()——那会清空尺寸缓存，
 // 历史行在 estimate(160) 与真实高度间反复横跳，滚动条上下抽搐。
 watch(
-  () => [messages.value.length, hasLiveAssistantTurn.value] as const,
+  () => [messages.value.length, hasLiveAssistantTurn.value, totalSize.value] as const,
   async () => {
     await nextTick();
-    updateScrollToBottomVisibility();
-    updateActiveUserMessage();
     if (stickToBottom.value) {
       pinToBottomIfSticky();
+    } else {
+      updateScrollToBottomVisibility();
     }
+    updateActiveUserMessage();
   },
 );
+
+watch(conversationId, (newId, oldId) => {
+  if (newId && newId !== oldId) {
+    stickToBottom.value = true;
+    void scrollToBottom();
+  }
+});
 
 // 流式正文/工具输出增高：rAF 合并，仅贴底时跟滚；高度交给 measureElement 的 ResizeObserver。
 watch(

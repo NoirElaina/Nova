@@ -19,62 +19,63 @@
 
 ## 📖 简介
 
-**Nova** 是一个本地桌面 AI 编码助手，由 Vue 3 前端与 Tauri 2 + Rust 后端组成。专为实现可控的 AI 自动化、人工干预流程和端到端任务执行而设计。
+**Nova** 是一款专为开发者设计的本地桌面 AI 编码助手，采用微内核与极薄桌面宿主解耦架构，由 Vue 3 前端、Tauri 2 桌面壳以及纯 Rust 构建的 Headless 核心引擎与独立 CLI/TUI 组成。
 
-Nova 不依赖云端执行环境 —— 所有工具执行、文件操作和终端会话都在本地完成，数据完全留在你的设备上。
+Nova 专为实现高可控性的 AI 自动化、人工审批干预及端到端工程任务设计。所有工具执行、文件读写、沙箱隔离与终端会话均在本地执行，核心数据与 API Key 均持久化于本机，不依赖任何第三方云端代理。
 
 ---
 
 ## ✨ 特性亮点
 
-| 类别 | 能力 |
-|------|------|
-| 🤖 **多协议多模型** | Anthropic Claude / OpenAI Chat Completions / OpenAI Responses / 任意 OpenAI 兼容端点（DeepSeek、Kimi、智谱 GLM、硅基流动、OpenRouter 等），支持动态拉取模型列表 |
-| 🛠️ **内置工具套件** | Shell 执行、文件读写/补丁、代码搜索（内置 ripgrep）、Web 搜索/抓取、浏览器自动化、定时任务、MCP 等 |
-| 🤖 **智能体套件** | 自定义提示词 + 工具/技能/MCP 装备清单，完整替换默认系统提示词；按会话挂载，独立配置 |
-| 🧩 **技能系统** | 基于 SKILL.md 的可插拔技能包（30+ 内置），支持启用/停用，停用后对 AI 完全不可见 |
-| 🪝 **生命周期钩子** | 支持工具执行前/后/失败拦截、子代理启动/停止等多生命周期钩子入口，可注入消息或中断流程 |
-| 🖥️ **对话作用域工作区** | 每个对话拥有独立持久化工作区、Shell 会话、浏览器状态、会话文件 |
-| 👁️ **人工干预流程** | 权限申请与审批，敏感操作不会静默执行；敏感路径与高危命令静态权限判定 |
-| 🌐 **内置浏览器（Nova Browser）** | 独立窗口，支持导航、快照、点击、输入、元素标注 |
-| 🔌 **MCP 集成** | Model Context Protocol：stdio / SSE / Streamable HTTP 三种传输，动态工具桥接 |
-| ⏰ **定时任务** | Cron 调度（croner），持久化与会话级任务，日历式时间选择器 |
-| 🧠 **记忆系统** | 跨会话的偏好、规则和事实记忆，自动去重与冲突清理 |
-| 🔐 **本地加密** | API Key 通过 AES-GCM 加密存储，主密钥仅存于本机 |
-| 🎯 **多模式 Agent** | Agent / Plan / Auto 三种模式灵活切换，状态机驱动 |
+| 类别 | 能力说明 |
+|------|----------|
+| 🤖 **多协议多模型** | 支持 Anthropic Claude、OpenAI Chat Completions、OpenAI Responses 规范及任意 OpenAI 兼容端点（DeepSeek、Kimi、智谱 GLM、硅基流动、Ollama、OpenRouter 等），支持端点模型列表动态拉取。 |
+| 🛡️ **双平台系统沙箱** | **Windows**：基于受限令牌（Restricted Token）、合成 SID、ACL 访问控制与作业对象（JobObject）实现细粒度写隔离；<br>**Linux**：基于 `bubblewrap` (bwrap) 隔离命名空间与文件系统写入。 |
+| 🔍 **静态安全与权限** | 集成 `tree-sitter-bash` 对终端命令进行 AST 语法分析，识别敏感路径、反弹 Shell 与高危命令混淆，严格遵循 fail-closed 静态拦截与人机审批。 |
+| 🔌 **现代 MCP 协议栈** | 基于 `rmcp` 现代协议栈实现，全面支持 stdio、SSE 与 Streamable HTTP 三种传输协议，内置能力协商、取消传播、OAuth 2.1 鉴权及 Elicitation 交互。 |
+| 🖥️ **微内核与多宿主** | 解耦为 `nova-protocol`、`nova-core`、`nova-client` 与 `nova-cli`。除 Tauri 桌面端外，同时提供独立命令行工具及全功能 Ratatui 终端 TUI。 |
+| 🛠️ **内置工具套件** | 提供统一 Shell 执行、代码补丁（`apply_patch`）、内置 ripgrep 极速搜索、Web 抓取/搜索、浏览器自动化、定时任务、多智能体协同等 26+ 核心内置工具。 |
+| 🧩 **技能系统 (Skills)** | 遵循 `SKILL.md` 标准的可插拔技能包体系（内置 30+ 常用开发技能），支持按需启用/停用，停用后对模型完全不可见，零额外上下文开销。 |
+| 🤖 **智能体套件 (Bundles)** | 自定义系统提示词 + 专属工具/技能/MCP 装备清单，支持会话级挂载与隔离，支持在不同场景快速切换专职 Agent。 |
+| 🪝 **生命周期钩子** | 覆盖 `pre_tool_use`、`post_tool_use`、`subagent_start` 等 12 个生命周期切入点，支持注入上下文消息、阻断流程或重定向执行。 |
+| 🌐 **内置 Nova Browser** | 原生 WebView2 自动化窗口，支持 URL 导航、页面渲染快照、元素标注、文本输入与点击交互。 |
+| ⏰ **Cron 定时自动化** | 基于 `croner` 的 5 字段标准 Cron 自动化任务调度，支持会话级与持久化任务，配备可视化时间选择器。 |
+| 🧠 **本地持久化记忆** | 分离 `preference`（偏好）、`rule`（规则）与 `fact`（事实），跨会话检索与自动冲突去重，基于 SQLite 长期存储。 |
+| 🔐 **本地凭证加密** | 用户 API Key 统一经由 AES-256-GCM 本地加密保存，解密主密钥仅存于本机受保护目录。 |
 
 ---
 
 ## 🏗️ 技术栈
 
-### 前端
+### 前端 (Web & Desktop UI)
 
-| 分类 | 技术 |
-|------|------|
-| 框架 | Vue 3.5 + Pinia 3 + VueUse 14 |
-| 构建 | Vite 6 + TypeScript 5.6 |
-| 样式 | TailwindCSS 4.2 |
-| UI 组件 | reka-ui + shadcn/ui (Vue) + lucide-vue-next |
-| 终端模拟 | xterm 6.0 |
-| Markdown | markdown-it + KaTeX + highlight.js |
-| 图表 | echarts 6 |
-| 数学公式 | KaTeX |
-| 代码高亮 | highlight.js |
-| 文档处理 | pdfjs-dist + jszip |
+| 分类 | 技术栈 |
+|------|--------|
+| 核心框架 | Vue 3.5 + Pinia 3 + VueUse 14 + Vue Router 4 |
+| 构建工具 | Vite 6 + TypeScript 5.6 + vue-tsc |
+| 样式与组件 | TailwindCSS 4 + Reka UI + shadcn/ui (Vue) + Lucide Icons |
+| 终端模拟 | @xterm/xterm 6.0 + @xterm/addon-fit |
+| 文本渲染 | markdown-it + KaTeX (数学公式) + highlight.js (语法高亮) |
+| 图表可视化 | Apache ECharts 6 |
 
-### 后端
+### 后端与核心引擎 (Rust Cargo Workspace)
 
-| 分类 | 技术 |
-|------|------|
-| 框架 | Tauri 2 (Rust 2021 Edition) |
-| 异步运行时 | Tokio |
-| 数据存储 | SQLite (SQLx) |
-| 搜索引擎 | ripgrep（内置 rg 二进制 + grep-regex 内核） |
-| 进程管理 | portable-pty 持久化终端 |
-| Cron 调度 | croner 3 |
-| Token 计数 | tiktoken-rs（o200k_base BPE） |
-| 命令权限判定 | 静态语义与路径约束检查 |
-| 加密 | aes-gcm（API Key 本地加密） |
+| 分类 | 技术栈 |
+|------|--------|
+| 架构体系 | Cargo Workspace 微内核架构（Edition 2021, Rust 1.85+） |
+| 桌面框架 | Tauri 2 (包含 Windows NSIS 安装包、WebView2 宿主与进程守护) |
+| 异步运行时 | Tokio (全异步事件驱动) + futures-util |
+| 类型契约生成 | ts-rs (自动由 Rust 结构体生成前端 TypeScript 类型定义) |
+| 进程 IPC 通讯 | stdio 子进程管道 / UDS (Unix Domain Socket / Windows 命名管道) + WebSocket |
+| 终端与 TUI | portable-pty (跨平台 PTY) + Ratatui 0.29 + Crossterm 0.28 |
+| 沙箱与安全 | Windows Restricted Token + JobObject / Linux Bubblewrap (bwrap) |
+| AST 语法分析 | tree-sitter 0.25 + tree-sitter-bash (静态分析终端命令语义) |
+| 现代 MCP | rmcp 3.9 (stdio, SSE, Streamable HTTP, OAuth 2.1, Elicitation) |
+| 搜索引擎 | ripgrep (集成 rg 二进制 + grep-regex 运行时) |
+| 任务调度 | croner 3.0 (Cron 表达式解析与定时调度器) |
+| 数据持久化 | SQLite 3 (sqlx 异步数据库驱动) |
+| Token 估算 | tiktoken-rs (o200k_base / cl100k_base BPE) |
+| 数据加密 | aes-gcm (AES-256-GCM 本地敏感密钥加密) |
 
 ---
 
@@ -82,47 +83,49 @@ Nova 不依赖云端执行环境 —— 所有工具执行、文件操作和终�
 
 ### 前置要求
 
-| 依赖 | 最低版本 |
-|------|----------|
-| Node.js | 18+ |
-| Rust | 1.85+ |
-| Tauri CLI | 2+ |
+- **Node.js**: 18.0 或更高版本
+- **Rust**: 1.85.0 或更高版本（需安装 `clippy` 组件）
+- **Tauri CLI**: 2.0+ (`npm install -g @tauri-apps/cli` 或使用项目自带依赖)
+- **C/C++ 构建工具**:
+  - Windows: Visual Studio C++ 生成工具 (MSVC)
+  - Linux: `build-essential`, `libwebkit2gtk-4.1-dev`, `libssl-dev` 等依赖
 
-### 安装依赖
+### 安装步骤
 
 ```bash
-git clone <your-repo-url>
-cd nova
+# 克隆仓库
+git clone https://github.com/NoirElaina/Nova.git
+cd Nova
 
 # 安装前端依赖
 npm install
-
-# Rust 依赖会在首次构建时自动拉取
 ```
 
-### 开发模式
+### 常用开发与构建命令
+
+| 命令 | 说明 |
+|------|------|
+| `npm run dev` | 启动前端本地开发服务器（端口 1420） |
+| `npm run tauri` | 启动完整的 Tauri 桌面端应用（支持前后端热重载） |
+| `npm run build:cli` | 编译独立的 `nova-cli` Release 可执行文件 |
+| `npm run sync:cli` | 自动编译并将 `nova-cli` 二进制同步至桌面端打包目录 `src-tauri/bin/` |
+| `npm run gen:bindings` | 提取 Rust 协议结构并更新 TypeScript 类型契约 (`src/lib/protocol.ts`) |
+| `npm run check:contract` | 校验前后端类型契约一致性（CI 强制门禁） |
+| `npm test` | 执行 Vitest 前端单元测试 |
+| `npm run test:e2e` | 运行 Playwright 桌面 UI 冒烟测试 |
+| `npm run build` | 执行前端类型检查 (`vue-tsc`) 与生产构建 (`vite build`) |
+| `npm run tauri:build` | 桌面应用生产打包（根据当前平台自动检测打包格式） |
+| `npm run tauri:win:build` | 显式针对 Windows 目标平台打包 (`x86_64-pc-windows-msvc`) |
+| `npm run tauri:linux:build` | 显式针对 Linux 目标平台打包 (`x86_64-unknown-linux-gnu`) |
+
+### Rust 代码检查与测试
 
 ```bash
-# 仅启动 Web UI（端口 1420，适合前端调试）
-npm run dev
+# 规范检查：禁止未处理的 unwrap 与 expect，禁止所有 warning
+cargo clippy --workspace --all-targets -- -D clippy::unwrap_used -D clippy::expect_used -D warnings
 
-# 启动完整 Tauri 桌面应用（含前后端热重载）
-npm run tauri
-```
-
-### 生产构建
-
-```bash
-# 构建前端资源（含 vue-tsc 类型检查）
-npm run build
-
-# 构建桌面应用（自动检测当前平台）
-npm run tauri:build
-
-# 指定平台构建
-npm run tauri:win:build     # Windows
-npm run tauri:mac:build     # macOS
-npm run tauri:linux:build   # Linux
+# 执行全工作区单元测试与集成测试
+cargo test --workspace --no-fail-fast
 ```
 
 ---
@@ -131,33 +134,40 @@ npm run tauri:linux:build   # Linux
 
 ```
 Nova/
-├── src/                          # Vue 3 前端
-│   ├── components/
-│   │   ├── agent/                #   智能体配置/市场页
-│   │   ├── chat/                 #   对话 UI（消息、工作区抽屉、导航等）
-│   │   ├── hooks/                #   钩子配置页
-│   │   ├── layout/               #   布局 + 设置页 Tab（模型/MCP/技能/记忆…）
-│   │   ├── schedule/             #   定时任务页
-│   │   └── ui/                   #   基础 UI 组件 (shadcn/ui)
-│   ├── features/
-│   │   ├── browser/              #   Nova Browser 自动化
-│   │   ├── chat/                 #   对话核心逻辑（controllers/services/utils）
-│   │   └── workspace/            #   工作区 API
-│   └── lib/                      # 公共库（载荷构造、类型、Markdown 渲染等）
-├── src-tauri/                    # Tauri + Rust 后端
-│   └── src/
-│       ├── command/              # Tauri IPC 命令层（18 个模块，96 个命令）
-│       ├── llm/
-│       │   ├── adapters/         #   API 协议适配（anthropic/openai/responses）
-│       │   ├── tools/            #   26 个工具模块（build.rs 自动注册）
-│       │   ├── services/         #   21 个服务（智能体/钩子/MCP/Cron…）
-│       │   ├── commands/         #   内部命令（compact/memory/resume）
-│       │   ├── query/            #   Agent 模式状态机
-│       │   └── utils/            #   系统提示词、权限、token 计数等
-│       ├── prompt/               # 系统提示词模板
-│       ├── windowTokens/         # 模型上下文窗口预设库
-│       └── logging/              # 日志配置
-└── public/                       # 静态资源
+├── crates/
+│   ├── nova-protocol/            # 核心通信协议契约（ts-rs 强类型导出与共享 RPC 契约）
+│   ├── nova-core/                # Headless Agent 核心引擎（完全无 GUI 依赖）
+│   │   ├── src/agent/            #   执行引擎、会话状态机、工具系统
+│   │   │   ├── capabilities/     #   MCP 适配、记忆系统、技能动态加载、上下文紧凑
+│   │   │   ├── lifecycle/        #   生命周期拦截钩子系统 (Hooks)
+│   │   │   ├── orchestration/    #   多智能体协作看板 (Board) 与子智能体编排
+│   │   │   ├── permissions/      #   tree-sitter-bash AST 静态命令分析与审批规则
+│   │   │   ├── sandbox/          #   Windows 受限令牌沙箱与 Linux Bubblewrap 驱动
+│   │   │   ├── session/          #   SQLite 会话持久化、事件投影与历史记录
+│   │   │   └── tools/            #   26+ 核心内置工具 (apply_patch, grep, exec 等)
+│   │   ├── src/api/              #   引擎公开外部调用接口 (Settings, Shell, MCP, Cron 等)
+│   │   ├── src/provider/         #   多模型 Provider 适配器 (Claude, OpenAI, Responses)
+│   │   └── src/services/         #   常驻后台服务 (UnifiedExec, Cron 调度, GitOps)
+│   ├── nova-client/              # 跨进程通信客户端（支持 stdio 单会话 / UDS+WebSocket 多窗口共享）
+│   └── nova-cli/                 # 独立 CLI 命令行、Ratatui 全屏终端 TUI 与守护进程服务 (nova serve)
+├── src-tauri/                    # Tauri 2 极薄桌面壳
+│   ├── src/
+│   │   ├── command/              #   桌面特权能力 IPC 派发层
+│   │   ├── services/             #   原生窗口控制与 WebView2 独立浏览器会话
+│   │   └── supervisor/           #   后台内核守护进程看门狗 (Supervisor)
+│   ├── nsis/                     #   Windows NSIS 安装脚本与升级/卸载进程挂钩
+│   └── capabilities/             #   Tauri 2 窗口与系统操作权限声明
+├── src/                          # Vue 3 前端应用
+│   ├── components/               #   业务组件（Chat 对话面板、工作区抽屉、设置面板、基础 UI）
+│   ├── composables/              #   Vue 组合式函数（滚动追踪、键盘快捷键、会话交互）
+│   ├── features/                 #   特性模块（Nova Browser 浏览器自动化、会话控制）
+│   ├── stores/                   #   Pinia 状态存储 (agentSession 等)
+│   └── lib/                      #   TypeScript 协议绑定、Markdown/KaTeX 渲染工具
+├── scripts/                      # 契约生成与自动化构建脚本 (check-contract / gen-bindings / sync-cli)
+└── .github/                      # CI/CD 自动化流水线
+    └── workflows/
+        ├── ci.yml                #   跨平台单元测试、类型契约校验与 Clippy 严格规范检查
+        └── release.yml           #   版本打标签自动发布与签署安装包打包
 ```
 
 ---
@@ -173,184 +183,106 @@ Nova/
 └───────┼──────────────┼──────────────┼───────────────┼───────────┘
         │              │              │               │
         ▼              ▼              ▼               ▼
-┌──────────────────── Tauri IPC (96 commands) ─────────────────────┐
-└─────────────────────────────┬─────────────────────────────────────┘
+┌─────────────────── Tauri Desktop Shell (Thin) ──────────────────┐
+│  - 原生窗口生命周期管理     - WebView2 Nova Browser 自动化        │
+│  - 自动更新与系统托盘       - 守护进程看门狗 (Supervisor)         │
+└─────────────────────────────┬───────────────────────────────────┘
                               │
-┌─────────────────────────────▼─────────────────────────────────────┐
-│                     Rust Backend (Tauri 2)                        │
-│  ┌──────────┐  ┌───────────┐  ┌──────────┐  ┌──────────────┐   │
-│  │ Commands │  │ LLM Core  │  │  Tools   │  │  Services    │   │
-│  │  (IPC)   │  │(Adapters) │  │  (30个)  │  │   (21个)     │   │
-│  └──────────┘  └───────────┘  └──────────┘  └──────────────┘   │
-│  ┌──────────┐  ┌───────────┐  ┌──────────┐  ┌──────────────┐   │
-│  │  SQLite  │  │  Memory   │  │   MCP    │  │ Agent Hooks  │   │
-│  │ (SQLx)   │  │  System   │  │  Client  │  │ Skills Cron  │   │
-│  └──────────┘  └───────────┘  └──────────┘  └──────────────┘   │
+            (nova-client: stdio / UDS + WebSocket)
+                              │
+┌─────────────────────────────▼───────────────────────────────────┐
+│              nova-core / nova-daemon (Headless Core)            │
+│  ┌───────────────────────┐  ┌────────────────────────────────┐  │
+│  │   Agent Session Engine│  │      Multi-Provider Adapters   │  │
+│  │ (State Machine, Steer)│  │(Anthropic / OpenAI / Responses)│  │
+│  └───────────┬───────────┘  └────────────────┬───────────────┘  │
+│              │                               │                  │
+│  ┌───────────▼───────────┐  ┌────────────────▼───────────────┐  │
+│  │   Tools Suite (26+)   │  │    Modern MCP Stack (rmcp)     │  │
+│  │(apply_patch, grep...) │  │ (stdio / SSE / Streamable HTTP)│  │
+│  └───────────┬───────────┘  └────────────────┬───────────────┘  │
+│              │                               │                  │
+│  ┌───────────▼───────────┐  ┌────────────────▼───────────────┐  │
+│  │ Security & Sandbox    │  │    Storage & State Persistence │  │
+│  │ (AST Check, Win Token,│  │   (SQLite SQLx, Memory, Hooks, │  │
+│  │  Linux Bubblewrap)    │  │    Cron Scheduler, Tiktoken)   │  │
+│  └───────────────────────┘  └────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-### 数据流
-
-```
-用户消息 → 上下文组装（历史 + MCP + 记忆 + 会话文件）
-    → LLM 调用（协议适配器流式解析）
-    → 工具执行循环（权限审批 + 钩子拦截）
-    → 状态持久化（SQLite）
-    → Tauri Events 实时推送 → 前端更新
-```
-
-### 通信方式
-
-| 方向 | 机制 | 用途 |
-|------|------|------|
-| 前端 → 后端 | Tauri IPC (invoke) | 命令调用、配置读写 |
-| 后端 → 前端 | Tauri Events (emit) | 流式响应推送、状态变更通知 |
-
 ---
 
-## 🧩 核心模块说明
+## 🧩 核心机制详解
 
-### LLM 协议适配 (`src-tauri/src/llm/adapters/`)
+### 1. LLM 协议适配 (`crates/nova-core/src/provider/adapters/`)
 
-三种 API 协议适配器，流式事件统一规范化为共享 `Delta` 类型：
+流式事件统一规范化为共享 `Delta` 数据结构，提供端到端一致的思考过程与工具调用解析：
 
-| 适配器 | 说明 |
-|--------|------|
-| `anthropic` | Claude 协议，支持 extended thinking、stop sequences |
-| `openai` | OpenAI Chat Completions 兼容协议（默认，覆盖所有兼容端点） |
-| `openai_responses` | OpenAI Responses API |
+- `anthropic`: 支持 Claude 原生协议、Extended Thinking 与 Stop Sequences。
+- `openai`: 支持 OpenAI Chat Completions 协议及主流兼容平台（DeepSeek、Kimi、GLM 等）。
+- `responses`: 支持 OpenAI Responses API。
 
-新增提供商无需写代码 —— 在设置页填入 `base_url` + `api_key` + `model`，选择对应协议即可。`fetch_available_models` 支持从兼容端点动态拉取模型列表（内置常见兼容子路径推断）。
+### 2. 双平台安全沙箱 (`crates/nova-core/src/agent/sandbox/`)
 
-### 工具系统 (`src-tauri/src/llm/tools/`)
+- **Windows**: 采用受限令牌 (`CreateRestrictedToken`) 剥离管理员特权，结合合成受限 SID、精确 ACL 目录白名单与 Windows 作业对象 (`JobObject`) 限制子进程资源。
+- **Linux**: 驱动 `bubblewrap` (bwrap)，对文件系统写入进行隔离绑定，保护敏感系统路径。
+- **静态命令检查**: 利用 `tree-sitter-bash` 在命令执行前进行 AST 语法树解析，智能拦截命令管道混淆、动态执行注入与越权访问。
 
-**零手写注册**：`build.rs` 在编译期扫描 `tools/*/mod.rs` 中导出的 `registrations()`，自动生成工具注册表。新增工具只需创建目录并实现注册函数，无需修改任何中心清单。
+### 3. 工具系统 (`crates/nova-core/src/agent/tools/`)
 
-| 类别 | 工具 |
-|------|------|
-| 终端 | `Bash`（AST 权限判定） |
-| 文件编辑 | `Read` · `Write` · `Edit` · `MultiEdit` |
-| 搜索 | `Grep` · `Glob` · `git_diff` · `web_search` · `web_fetch` |
-| 浏览器 | `nova_browser_navigate/click/type/snapshot/reset` |
-| 桌面控制 | `computer_use` |
-| 规划 | `enter_plan_mode` · `exit_plan_mode` · `TodoWrite` |
-| 交互 | `ask_user_question` |
-| 定时任务 | `CronCreate` · `CronDelete` · `CronList` |
-| 记忆 | `remember_global_memory` |
-| 技能 | `Skill` |
-| MCP | `mcp_auth` · `list_mcp_resources` · `read_mcp_resource` |
-| 配置 | `config_tool` |
+涵盖 26+ 核心内置工具：
+- **文件操作**: `read_tool`, `write_tool`, `edit_tool`, `multi_edit_tool`, `apply_patch`
+- **代码检索**: `grep_tool` (内置 ripgrep 极速正则检索), `glob_tool`
+- **终端执行**: `unified_exec_tool` (受控 PTY 统一终端命令执行与会话复用)
+- **网络与浏览器**: `web_search_tool`, `web_fetch_tool`, `browser_tool` (Nova Browser 原生操作)
+- **流程与多智能体**: `ask_user_question_tool`, `write_plan_tool`, `todo_write_tool`, `spawn_agent_tool`, `board_tool`
+- **MCP 与技能**: `mcp_auth_tool`, `list_mcp_resources_tool`, `read_mcp_resource_tool`, `skill_tool`
 
-### 智能体套件 (`src-tauri/src/llm/services/agent_bundles/`)
+### 4. 现代 MCP 协议栈 (`crates/nova-core/src/agent/capabilities/mcp/`)
 
-- **定义**：提示词 + 工具/技能/MCP 服务器装备清单，存储于 `agents/<id>.json`
-- **提示词**：完整替换默认系统提示词，实现真正独立的智能体
-- **锁定工具**：`EnterPlanMode`/`ExitPlanMode`/`ask_user_question` 恒可用（流程必需）
-- **会话挂载**：按会话绑定，进程内缓存 + 写穿透；使用中不允许切换
-- **工具过滤**：未勾选的工具对 AI 完全不可见（提示词与执行层双重过滤）
-
-### 技能系统 (`src-tauri/src/llm/services/skills/`)
-
-- 扫描 `skills/` 目录下所有 `SKILL.md`（frontmatter 含 name/description）
-- 停用的技能从系统提示词和 SkillTool 中完全移除，不消耗 token
-- 内置 30+ 技能：docx/pptx/pdf 处理、前端设计、品牌规范、canvas 设计、调试方法论等
-
-### 钩子系统 (`src-tauri/src/llm/services/hooks/`)
-
-12 个钩子入口，可注入消息、阻止继续、覆盖错误：
-
-| 阶段 | 钩子 |
-|------|------|
-| 会话 | `session_start` · `session_end` |
-| 提示 | `user_prompt_submit` |
-| 工具 | `pre_tool_use` · `post_tool_use` · `post_tool_use_failure` |
-| 压缩 | `pre_compact` · `post_compact` |
-| 停止 | `stop` · `error` |
-| 子智能体 | `subagent_start` · `subagent_stop` |
-
-### 记忆系统
-
-- **存储**：SQLite + 文件备份，分 `preference`（偏好）、`rule`（规则）、`fact`（事实）
-- **检索**：查询感知，注入持久规则/偏好 + 当前请求相关事实
-- **维护**：自动去重、冲突清理，新规则替换过时重复项
-
-### 定时任务
-
-- **调度**：标准 5 字段 Cron（croner 解析），后台调度循环随应用启动
-- **存储**：`session`（会话级）/ `durable`（持久化）
-- **绑定**：每个任务自动创建并绑定专用对话
-- **UI**：日历式时间选择器（单次/每天/每周/每月/自定义），Cron 反解析为可读描述
-
-### 安全与权限
-
-- **API Key 加密**：AES-GCM，主密钥仅存于本机 `master_key` 文件
-- **Bash 权限判定**：tree-sitter-bash 解析命令 AST，识别 `-c`/`eval`/`$()`/wrapper 等绕过手段，fail-closed（无法解析则拒绝）
-- **权限审批**：弹窗展示具体命令，单次拒绝不记忆
+基于 `rmcp` 现代标准实现，全面覆盖：
+- 支持 **stdio**, **SSE (Server-Sent Events)** 与 **Streamable HTTP** 三种通信连接。
+- 支持 MCP 服务端能力动态协商与客户端取消信号即时传播。
+- 内置 **OAuth 2.1** 认证流程及用户交互输入拉取（Elicitation）。
 
 ---
 
 ## 🔧 扩展指南
 
-### 添加新工具
+### 添加新技能 (Skill)
 
-1. 在 `src-tauri/src/llm/tools/` 下创建新模块目录
-2. 实现注册元数据（名称、描述、参数 schema、权限）
-3. 在模块 `mod.rs` 中导出 `registrations()`
-4. 重新编译 —— `build.rs` 自动发现并注册，无需修改中心清单
-
-```rust
-// tools/my_tool/mod.rs
-pub(crate) fn registrations() -> Vec<ToolRegistration> {
-    vec![ToolRegistration {
-        name: "my_tool".into(),
-        description: "工具描述".into(),
-        parameters: serde_json::json!({ /* JSON Schema */ }),
-        // ...
-    }]
-}
-```
-
-### 添加新 IPC 命令
-
-1. 在 `src-tauri/src/command/` 对应模块添加 `#[tauri::command]` 函数
-2. 在 `lib.rs` 的 `invoke_handler` 中注册
-3. 前端通过 `invoke("command_name", { params })` 调用
-
-### 添加新技能
-
-在应用数据目录 `skills/` 下创建 `my-skill/SKILL.md`：
+在技能目录创建 `my-skill/SKILL.md`：
 
 ```markdown
 ---
 name: my-skill
-description: 一句话描述何时使用此技能
+description: 简明描述何时应当触发和使用该技能
 ---
 
-# 技能内容
+# 技能指引
 
-具体指令、流程、模板……
+编写该技能针对特定领域的最佳实践、工作流指引或专属提示模板。
 ```
 
-技能目录下的附属文件（脚本、参考文档）会随技能一并暴露给 AI。
+### 添加新 LLM 服务商
 
-### 添加新 LLM 提供商
-
-无需写代码：设置 → 模型 → 添加提供商，填写 `base_url`、`api_key`，选择协议（anthropic / openai / openai_responses），保存即可。支持从 `/v1/models` 端点自动拉取模型列表。
+无需修改代码，直接在桌面端或 CLI 配置中添加：
+1. 打开 **设置 → 模型 → 添加提供商**。
+2. 填写服务商的 `Base URL` 与 `API Key`。
+3. 选择协议规范（`OpenAI`、`Anthropic` 或 `Responses`），即可一键拉取可用模型。
 
 ---
 
 ## 💻 系统要求
 
-| 项目 | 要求 |
-|------|------|
-| 操作系统 | Windows 10+、macOS 10.15+、Linux (glibc 2.31+) |
-| Node.js | 18+ |
-| Rust | 1.85+ |
-| Tauri CLI | 2+ |
-| 磁盘空间 | ≥ 500MB（含 Rust 编译缓存） |
+| 项目 | 推荐要求 |
+|------|----------|
+| 操作系统 | Windows 10/11 (x64), Linux (glibc 2.31+, 如 Ubuntu 20.04+), macOS 11+ |
+| 内存 | ≥ 4 GB RAM |
+| 磁盘空间 | ≥ 1 GB 可用空间（包含本地依赖缓存与运行日志） |
 
 ---
 
 <p align="center">
-  <sub>Built with Vue 3 + Tauri 2 + Rust</sub>
+  <sub>Built with ❤️ by the Nova Team · Powered by Vue 3 + Tauri 2 + Rust</sub>
 </p>

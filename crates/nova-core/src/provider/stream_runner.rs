@@ -255,6 +255,11 @@ pub async fn run_streaming<P: StreamParser>(
                 )));
             }
             _ = cancel_token.cancelled() => {
+                tracing::info!(
+                    provider = provider,
+                    model = model,
+                    "Provider SSE stream cancelled mid-response"
+                );
                 // 把已流式输出的部分内容封装成 partial assistant 消息返回，
                 // 确保事件日志与 UI 历史保持一致。
                 let partial_messages = build_partial_with_parser_flush(

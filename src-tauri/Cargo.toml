@@ -42,8 +42,5 @@ url = "2.5.8"
 base64 = "0.22.1"
 image = "0.24"
 
-[target.'cfg(windows)'.dependencies]
-winreg = "0.10"
-
 [lints]
 workspace = true

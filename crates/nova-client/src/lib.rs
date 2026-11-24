@@ -209,7 +209,7 @@ impl Client {
 
     /// 仅连接已存在的共享 UDS 守护进程并完成版本握手（不自动拉起）。
     pub async fn connect_uds(socket_path: &Path, options: ClientOptions) -> Result<Arc<Self>, String> {
-        match try_connect_uds(socket_path, &options).await {
+        match try_connect_uds(socket_path, &options, None).await {
             Ok(client) => Ok(client),
             Err(ProbeError::IncompatibleVersion { client, detail }) => {
                 client.shutdown();
@@ -225,7 +225,8 @@ impl Client {
         socket_path: &Path,
         options: ClientOptions,
     ) -> Result<Arc<Self>, String> {
-        match try_connect_uds(socket_path, &options).await {
+        let expected_fingerprint = nova_protocol::rpc::executable_fingerprint(cli_path);
+        match try_connect_uds(socket_path, &options, expected_fingerprint.as_deref()).await {
             Ok(client) => return Ok(client),
             Err(ProbeError::Fatal(err)) => return Err(err),
             Err(ProbeError::IncompatibleVersion { .. } | ProbeError::NotRunning(_)) => {}
@@ -242,7 +243,7 @@ impl Client {
         let _startup_lock = acquire_startup_lock(lock_path).await?;
 
         // 双重检查：持锁期间可能已由另一扇窗口完成启动。
-        match try_connect_uds(socket_path, &options).await {
+        match try_connect_uds(socket_path, &options, expected_fingerprint.as_deref()).await {
             Ok(client) => return Ok(client),
             Err(ProbeError::Fatal(err)) => return Err(err),
             Err(ProbeError::IncompatibleVersion { client, detail }) => {
@@ -276,7 +277,7 @@ impl Client {
                     "共享内核守护进程在就绪前退出（状态: {status}）"
                 ));
             }
-            match try_connect_uds(socket_path, &options).await {
+            match try_connect_uds(socket_path, &options, expected_fingerprint.as_deref()).await {
                 Ok(client) => return Ok(client),
                 Err(ProbeError::Fatal(err)) => return Err(err),
                 Err(ProbeError::IncompatibleVersion { detail, .. }) => {
@@ -505,7 +506,11 @@ async fn ack_initialized(client: &Client) -> Result<(), String> {
         .map_err(|_| "发送 initialized 通知失败：连接已关闭".to_string())
 }
 
-async fn try_connect_uds(socket_path: &Path, options: &ClientOptions) -> Result<Arc<Client>, ProbeError> {
+async fn try_connect_uds(
+    socket_path: &Path,
+    options: &ClientOptions,
+    expected_fingerprint: Option<&str>,
+) -> Result<Arc<Client>, ProbeError> {
     let (validated_path, _dir_guard) = match uds::validate_private_socket_path(socket_path) {
         Ok(ok) => ok,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -631,6 +636,19 @@ async fn try_connect_uds(socket_path: &Path, options: &ClientOptions) -> Result<
                 expected_client_version
             ),
         });
+    }
+
+    if let (Some(expected_fp), Some(actual_fp)) =
+        (expected_fingerprint, init.binary_fingerprint.as_deref())
+    {
+        if actual_fp != expected_fp {
+            return Err(ProbeError::IncompatibleVersion {
+                client,
+                detail: format!(
+                    "守护进程二进制指纹已变更: daemon({actual_fp}) != expected({expected_fp})"
+                ),
+            });
+        }
     }
 
     if let Err(err) = ack_initialized(&client).await {

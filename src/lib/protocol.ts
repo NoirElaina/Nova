@@ -142,7 +142,7 @@ export type InitializeParams = { clientInfo: ClientInfo, capabilities: ClientCap
 /**
  * `initialize` 响应：服务端自报身份、协议版本与可用能力。
  */
-export type InitializeResult = { serverInfo: ClientInfo, protocolVersion: string, capabilities: ServerCapabilities, };
+export type InitializeResult = { serverInfo: ClientInfo, protocolVersion: string, capabilities: ServerCapabilities, binaryFingerprint?: string | null, };
 
 export type ManualCompactOutcome = { before_tokens: number, after_tokens: number, saved_tokens: number, summary: string, };
 

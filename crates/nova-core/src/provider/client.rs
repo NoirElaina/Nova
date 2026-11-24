@@ -161,6 +161,13 @@ impl LlmClient {
             let resp = tokio::select! {
                 res = self.http_client.execute(request) => res,
                 _ = cancel_token.cancelled() => {
+                    tracing::info!(
+                        conversation_id = ?conversation_id,
+                        turn_id = ?active_turn_id,
+                        provider = provider_name,
+                        model = %self.model,
+                        "Provider HTTP request cancelled while awaiting response"
+                    );
                     return Ok((ProviderTurnResult {
                         messages: Vec::new(),
                         tool_calls: Vec::new(),

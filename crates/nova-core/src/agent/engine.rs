@@ -307,6 +307,12 @@ impl AgentEngine {
             loop_count += 1;
 
             if cancel_token.is_cancelled() {
+                tracing::info!(
+                    conversation_id = %conversation_id,
+                    turn_id = %turn_id,
+                    loop_count,
+                    "Agent turn cancelled before LLM step"
+                );
                 let _ = crate::agent::session::append_event(
                     &self.core,
                     conversation_id,
@@ -478,6 +484,14 @@ impl AgentEngine {
             if cancel_token.is_cancelled()
                 || provider_result.stop_reason.as_deref() == Some("cancelled")
             {
+                tracing::info!(
+                    conversation_id = %conversation_id,
+                    turn_id = %turn_id,
+                    loop_count,
+                    token_cancelled = cancel_token.is_cancelled(),
+                    provider_stop_reason = ?provider_result.stop_reason,
+                    "Agent turn cancelled after LLM step"
+                );
                 let _ = crate::agent::session::append_event(
                     &self.core,
                     conversation_id,

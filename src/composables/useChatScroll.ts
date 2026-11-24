@@ -1,4 +1,4 @@
-import { nextTick, ref, type ComputedRef, type Ref } from 'vue';
+import { getCurrentInstance, nextTick, onBeforeUnmount, ref, type ComputedRef, type Ref } from 'vue';
 import type { ChatMessage } from '../lib/chat-types';
 
 export interface UseChatScrollOptions {
@@ -20,6 +20,33 @@ export function useChatScroll(options: UseChatScrollOptions) {
   /** 用户是否贴近底部；流式增高时只在 true 时跟滚，避免抢滚动 */
   const stickToBottom = ref(true);
   const activeUserMessageIndex = ref<number | null>(null);
+  let isProgrammaticScroll = false;
+  let programmaticScrollRaf = 0;
+
+  const scheduleProgrammaticScrollReset = () => {
+    if (programmaticScrollRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(programmaticScrollRaf);
+      programmaticScrollRaf = 0;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      programmaticScrollRaf = requestAnimationFrame(() => {
+        programmaticScrollRaf = 0;
+        isProgrammaticScroll = false;
+      });
+    } else {
+      isProgrammaticScroll = false;
+    }
+  };
+
+  if (getCurrentInstance()) {
+    onBeforeUnmount(() => {
+      if (programmaticScrollRaf && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(programmaticScrollRaf);
+        programmaticScrollRaf = 0;
+      }
+      isProgrammaticScroll = false;
+    });
+  }
 
   const distanceFromBottomPx = () => {
     const el = options.chatAreaRef.value;
@@ -43,6 +70,7 @@ export function useChatScroll(options: UseChatScrollOptions) {
   const handleChatWheel = (event: WheelEvent) => {
     if (event.deltaY < 0) {
       // 只解除跟滚；此刻滚动尚未生效，不能立刻重算距离，否则又会被判回贴底
+      isProgrammaticScroll = false;
       stickToBottom.value = false;
     } else if (event.deltaY > 0) {
       // 下滑滚回底部附近时恢复跟滚
@@ -57,8 +85,10 @@ export function useChatScroll(options: UseChatScrollOptions) {
     if (count <= 0) return;
     // 直接改 scrollTop 比 scrollToIndex 更稳：不触发额外 layout 估算抖动
     const el = options.chatAreaRef.value;
+    isProgrammaticScroll = true;
     el.scrollTop = el.scrollHeight;
     showScrollToBottom.value = false;
+    scheduleProgrammaticScrollReset();
   };
 
   const scrollToBottom = async () => {
@@ -66,17 +96,24 @@ export function useChatScroll(options: UseChatScrollOptions) {
     stickToBottom.value = true;
     const count = options.virtualRowsCount.value;
     if (count > 0 && options.chatAreaRef.value) {
+      isProgrammaticScroll = true;
       options.chatAreaRef.value.scrollTop = options.chatAreaRef.value.scrollHeight;
+      showScrollToBottom.value = false;
       // 再对齐一次，等 virtualizer 用真实高度算完 totalSize
       requestAnimationFrame(() => {
-        if (options.chatAreaRef.value) {
+        if (options.chatAreaRef.value && stickToBottom.value) {
           options.chatAreaRef.value.scrollTop = options.chatAreaRef.value.scrollHeight;
         }
+        scheduleProgrammaticScrollReset();
       });
     } else if (options.chatAreaRef.value) {
+      isProgrammaticScroll = true;
       options.chatAreaRef.value.scrollTop = options.chatAreaRef.value.scrollHeight;
+      showScrollToBottom.value = false;
+      scheduleProgrammaticScrollReset();
+    } else {
+      updateScrollToBottomVisibility();
     }
-    updateScrollToBottomVisibility();
   };
 
   const scrollLastUserMessageToTop = async () => {
@@ -167,7 +204,9 @@ export function useChatScroll(options: UseChatScrollOptions) {
   };
 
   const handleChatScroll = () => {
-    updateScrollToBottomVisibility();
+    if (!isProgrammaticScroll) {
+      updateScrollToBottomVisibility();
+    }
     updateActiveUserMessage();
     options.onScrolled?.();
   };

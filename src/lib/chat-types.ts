@@ -15,6 +15,8 @@ export interface TurnCost {
   toolDurationMs: number;
   /** 本轮总耗时（发送到结束的墙钟差值），finalize 时写入 */
   turnDurationMs?: number;
+  /** 回合结束原因（如 end_turn / cancelled / interrupted / max_steps） */
+  stopReason?: string;
   toolSummary?: ToolTurnSummary;
   transcriptSegments?: AssistantTranscriptSegment[];
   contextCompacts: ContextCompactSummary[];

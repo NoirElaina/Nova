@@ -215,6 +215,13 @@ pub fn abort_turn_slot(conversation_id: Option<&str>) {
     let key = scope_key(conversation_id);
     let mut state = runtime_state().lock_unpoisoned();
     if let Some(runtime) = state.get_mut(&key) {
+        if runtime.active_turn_id.is_some() || runtime.cancel_token.is_some() {
+            tracing::warn!(
+                conversation_id = %key,
+                active_turn_id = ?runtime.active_turn_id,
+                "Agent turn slot aborted before normal completion"
+            );
+        }
         if let Some(token) = runtime.cancel_token.take() {
             token.cancel();
         }
@@ -290,6 +297,11 @@ pub fn request_cancel(conversation_id: Option<&str>) -> bool {
             runtime.queued_turns.clear();
             hit = true;
         }
+        tracing::info!(
+            conversation_id = %conv_id,
+            hit,
+            "Agent cancellation requested"
+        );
         return hit;
     }
 
@@ -306,6 +318,7 @@ pub fn request_cancel(conversation_id: Option<&str>) -> bool {
             hit = true;
         }
     }
+    tracing::info!(conversation_id = "<all>", hit, "Agent cancellation requested");
     hit
 }
 
@@ -320,6 +333,7 @@ pub fn cancel_all() -> bool {
         runtime.pending_steers.clear();
         runtime.queued_turns.clear();
     }
+    tracing::info!(hit, "Global agent cancellation requested (cancel_all)");
     hit
 }
 

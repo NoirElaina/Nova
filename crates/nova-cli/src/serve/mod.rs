@@ -503,6 +503,9 @@ async fn handle_message(
                     hooks: true,
                     escalation: true,
                 },
+                binary_fingerprint: std::env::current_exe()
+                    .ok()
+                    .and_then(|p| nova_protocol::rpc::executable_fingerprint(&p)),
             })
             .unwrap_or(Value::Null);
 

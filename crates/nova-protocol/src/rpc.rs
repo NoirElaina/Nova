@@ -109,4 +109,24 @@ pub struct InitializeResult {
     pub protocol_version: String,
     #[serde(default)]
     pub capabilities: ServerCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_fingerprint: Option<String>,
+}
+
+/// 计算可执行文件的规范路径 + 大小 + 修改时间指纹，用于识别后台守护进程是否已过期。
+pub fn executable_fingerprint(path: &std::path::Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = std::fs::metadata(&canonical).ok()?;
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!(
+        "{}:{}:{}",
+        canonical.to_string_lossy(),
+        meta.len(),
+        modified_nanos
+    ))
 }

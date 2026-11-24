@@ -3744,7 +3744,6 @@ dependencies = [
  "url",
  "uuid",
  "webview2-com",
- "winreg 0.10.1",
 ]
 
 [[package]]

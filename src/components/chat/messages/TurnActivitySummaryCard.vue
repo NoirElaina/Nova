@@ -5,8 +5,10 @@ import {
   renderToolTurnSummaryLine,
 } from "../../../features/chat/utils/tool-activity-summary";
 import {
+  extractShellCommandText,
   extractToolPath,
   fileNameFromPath,
+  isShellToolName,
   summarizeToolInfo,
 } from "../../../features/chat/utils/tool-info";
 import {
@@ -63,6 +65,12 @@ function rowText(entry: ToolTurnEntrySnapshot): string {
 }
 
 function rowTitle(entry: ToolTurnEntrySnapshot): string {
+  if (isShellToolName(entry.toolName)) {
+    const command = extractShellCommandText(entry.input || "");
+    if (command) {
+      return command;
+    }
+  }
   const path = extractToolPath(entry.input || "");
   if (path) {
     const name = fileNameFromPath(path);

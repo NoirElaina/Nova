@@ -341,6 +341,30 @@ pub fn render_ui_history(events: &[StoredEvent]) -> Vec<HistoryMessage> {
                     });
                 }
             }
+            SessionEvent::TurnEnd {
+                stop_reason: Some(reason),
+                ..
+            } => {
+                if let Some(last) = out.last_mut().filter(|m| m.role == "assistant") {
+                    let mut cost_val = last.cost.clone().unwrap_or_else(|| serde_json::json!({}));
+                    cost_val["stopReason"] = serde_json::json!(reason);
+                    last.cost = Some(cost_val);
+                } else if (reason == "cancelled" || reason == "interrupted")
+                    && out.last().is_some_and(|m| m.role == "user")
+                {
+                    out.push(HistoryMessage {
+                        id: Some(stored.seq),
+                        role: "assistant".to_string(),
+                        content: String::new(),
+                        reasoning: None,
+                        attachments: None,
+                        token_usage: None,
+                        cost: Some(serde_json::json!({
+                            "stopReason": reason,
+                        })),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -714,6 +738,88 @@ mod tests {
         assert_eq!(traces[1].turn_id, "turn-b");
         assert_eq!(traces[1].stop_reason, None);
         assert_eq!(traces[1].ended_at, None);
+    }
+
+    #[test]
+    fn render_ui_history_records_cancelled_stop_reason_on_assistant_turn() {
+        let events = vec![
+            StoredEvent {
+                seq: 1,
+                turn_id: Some("t1".to_string()),
+                trace_id: None,
+                event: SessionEvent::UserMessage {
+                    message: Message {
+                        role: Role::User,
+                        content: Content::Text("check repo".to_string()),
+                    },
+                    attachments: None,
+                },
+                created_at: 100,
+            },
+            StoredEvent {
+                seq: 2,
+                turn_id: Some("t1".to_string()),
+                trace_id: None,
+                event: SessionEvent::AssistantMessage {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: Content::Blocks(vec![ContentBlock::Thinking {
+                            thinking: "checking".to_string(),
+                            signature: String::new(),
+                        }]),
+                    },
+                    token_usage: None,
+                    cost: None,
+                },
+                created_at: 110,
+            },
+            StoredEvent {
+                seq: 3,
+                turn_id: Some("t1".to_string()),
+                trace_id: None,
+                event: SessionEvent::TurnEnd {
+                    turn_id: "t1".to_string(),
+                    stop_reason: Some("cancelled".to_string()),
+                },
+                created_at: 120,
+            },
+            StoredEvent {
+                seq: 4,
+                turn_id: Some("t2".to_string()),
+                trace_id: None,
+                event: SessionEvent::UserMessage {
+                    message: Message {
+                        role: Role::User,
+                        content: Content::Text("second question".to_string()),
+                    },
+                    attachments: None,
+                },
+                created_at: 200,
+            },
+            StoredEvent {
+                seq: 5,
+                turn_id: Some("t2".to_string()),
+                trace_id: None,
+                event: SessionEvent::TurnEnd {
+                    turn_id: "t2".to_string(),
+                    stop_reason: Some("cancelled".to_string()),
+                },
+                created_at: 210,
+            },
+        ];
+
+        let messages = render_ui_history(&events);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(
+            messages[1].cost.as_ref().and_then(|c| c.get("stopReason")).and_then(|v| v.as_str()),
+            Some("cancelled")
+        );
+        assert_eq!(messages[3].role, "assistant");
+        assert_eq!(
+            messages[3].cost.as_ref().and_then(|c| c.get("stopReason")).and_then(|v| v.as_str()),
+            Some("cancelled")
+        );
     }
 }
 

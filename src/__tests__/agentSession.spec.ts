@@ -149,4 +149,45 @@ describe("useAgentSessionStore", () => {
 
     expect(session.toolExecutionLogs[1].status).toBe("cancelled");
   });
+
+  it("keeps live assistant response intact until loadConversationMessages completes on handleTurnFinished", async () => {
+    const conversationStore = useConversationStore();
+    const sessionStore = useAgentSessionStore();
+    let resolveHistory!: (rows: Array<{ id: number; role: string; content: string }>) => void;
+    const historyPromise = new Promise<Array<{ id: number; role: string; content: string }>>((res) => {
+      resolveHistory = res;
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "load_history") {
+        return historyPromise;
+      }
+      return [];
+    });
+
+    conversationStore.selectConversation("conv-smooth");
+    sessionStore.handleTurnStarted("turn-smooth", "conv-smooth");
+    sessionStore.handleThinkingDelta("step 1", "turn-smooth");
+    sessionStore.handleTextDelta("final answer", "turn-smooth");
+
+    const finishPromise = sessionStore.handleTurnFinished("turn-smooth", "end_turn", "conv-smooth");
+    const session = sessionStore.getSession("conv-smooth");
+
+    // 历史未返回前必须保留实时内容，避免一帧空白导致视口抖动上跳
+    expect(session.isGenerating).toBe(false);
+    expect(session.assistantResponse).toBe("final answer");
+    expect(session.assistantReasoning).toBe("step 1");
+    expect(session.assistantSegments.length).toBeGreaterThan(0);
+
+    resolveHistory([
+      { id: 1, role: "user", content: "1+1" },
+      { id: 2, role: "assistant", content: "final answer", },
+    ]);
+    await finishPromise;
+
+    expect(session.messages).toHaveLength(2);
+    expect(session.assistantResponse).toBe("");
+    expect(session.assistantReasoning).toBe("");
+    expect(session.assistantSegments).toEqual([]);
+  });
 });

@@ -1,15 +1,27 @@
 <script setup lang="ts">
-import { onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
+import { getVersion } from '@tauri-apps/api/app'
 import { check } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 
+const appVersion = ref('0.1.0')
 const checkingUpdate = ref(false)
 const installingUpdate = ref(false)
 const updateStatus = ref<string | null>(null)
 const pendingVersion = ref<string | null>(null)
 let pendingUpdateHandle: Awaited<ReturnType<typeof check>> = null
+
+onMounted(() => {
+  void getVersion()
+    .then((version) => {
+      if (version) {
+        appVersion.value = version
+      }
+    })
+    .catch(() => {})
+})
 
 const closePendingUpdateHandle = async () => {
   const handle = pendingUpdateHandle
@@ -32,7 +44,7 @@ const handleCheckUpdate = async () => {
   try {
     const update = await check()
     if (!update) {
-      updateStatus.value = '当前已是最新版本（v0.1.0）。'
+      updateStatus.value = `当前已是最新版本（v${appVersion.value}）。`
       return
     }
     pendingUpdateHandle = update
@@ -77,7 +89,7 @@ const handleInstallUpdate = async () => {
         </svg>
         Nova
       </CardTitle>
-      <CardDescription class="font-mono text-xs">v0.1.0</CardDescription>
+      <CardDescription class="font-mono text-xs">v{{ appVersion }}</CardDescription>
     </CardHeader>
 
     <CardContent class="space-y-4 px-4">

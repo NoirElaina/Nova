@@ -45,7 +45,13 @@ async fn insert_events_tx(
     trace_id: Option<&str>,
     events: &[SessionEvent],
 ) -> Result<i64, String> {
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    // 使用 BEGIN IMMEDIATE 在读取 MAX(seq) 前直接获取写锁：
+    // 防止 WAL 模式下 DEFERRED 事务在“先读 seq 再写 INSERT”期间被并发提交使快照失效，
+    // 从而触发 SQLITE_BUSY_SNAPSHOT (517) 并绕过 busy_timeout。
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
     let mut next_seq: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE conversation_id = ?",
     )
@@ -394,4 +400,53 @@ pub async fn delete_events(core: &Core, conversation_id: &str) -> Result<(), Str
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    #[tokio::test]
+    async fn concurrent_insert_events_tx_avoids_sqlite_busy_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("concurrent.db");
+        let url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+        let opts = SqliteConnectOptions::from_str(&url)
+            .unwrap()
+            .journal_mode(SqliteJournalMode::Wal)
+            .create_if_missing(true)
+            .busy_timeout(std::time::Duration::from_secs(10));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::raw_sql(SESSION_EVENTS_SCHEMA)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for worker in 0..8 {
+            let pool_clone = pool.clone();
+            handles.push(tokio::spawn(async move {
+                let conv_id = format!("conv-{}", worker);
+                for step in 0..10 {
+                    let event = SessionEvent::TurnStart {
+                        turn_id: format!("turn-{}-{}", worker, step),
+                        trace_id: None,
+                    };
+                    insert_events_tx(&pool_clone, &conv_id, None, None, &[event])
+                        .await
+                        .expect("concurrent BEGIN IMMEDIATE insert must not hit SQLITE_BUSY_SNAPSHOT");
+                }
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+    }
 }

@@ -99,17 +99,116 @@ function formatPathSummary(path: string, maxLen = 72): string {
   return `${name} · ${clipped}`;
 }
 
+const SHELL_ENCODING_BOILERPLATE_RE =
+  /^(?:\[(?:system\.)?console\]::(?:input|output)encoding\s*=|\$outputencoding\s*=|\$psstyle\.outputrendering\s*=|(?:@\s*)?chcp\s+\d+(?:\s*(?:[12]?>>?\s*(?:nul|&1|\/dev\/null)|2>&1))*$)/i;
+
+const SHELL_DIR_CHANGE_RE = /^(?:cd(?:\s+\/d)?|set-location|sl|pushd)(?:\s+.*)?$/i;
+
+export function isShellToolName(toolName: string): boolean {
+  const lower = (toolName || "").toLowerCase();
+  return lower === "exec_command" || lower === "bash" || lower.includes("shell");
+}
+
+export function extractShellCommandText(
+  rawInput: string,
+  parsedInput?: Record<string, unknown> | null,
+): string | null {
+  const parsed = parsedInput === undefined ? parseToolInputJson(rawInput) : parsedInput;
+  const command =
+    readStringField(parsed, ["cmd", "command", "script"]) ||
+    extractJsonStringField(rawInput, ["cmd", "command", "script"]);
+  const trimmed = command?.trim();
+  return trimmed ? trimmed : null;
+}
+
+interface ShellStatementSlice {
+  text: string;
+  start: number;
+}
+
+function splitTopLevelShellStatements(command: string): ShellStatementSlice[] {
+  const statements: ShellStatementSlice[] = [];
+  let stmtStart = 0;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      if ((ch === "\\" || ch === "`") && i + 1 < command.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+
+    let sepLen = 0;
+    if (ch === ";" || ch === "\n") {
+      sepLen = 1;
+    } else if (ch === "\r") {
+      sepLen = command[i + 1] === "\n" ? 2 : 1;
+    } else if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
+      sepLen = 2;
+    }
+
+    if (sepLen > 0) {
+      const text = command.slice(stmtStart, i).trim();
+      if (text) {
+        statements.push({ text, start: stmtStart });
+      }
+      i += sepLen - 1;
+      stmtStart = i + 1;
+    }
+  }
+
+  const tail = command.slice(stmtStart).trim();
+  if (tail) {
+    statements.push({ text: tail, start: stmtStart });
+  }
+
+  return statements;
+}
+
+function isEncodingBoilerplate(statement: string): boolean {
+  return SHELL_ENCODING_BOILERPLATE_RE.test(statement.trim());
+}
+
+export function summarizeShellCommand(command: string, maxLen = 72): string {
+  const trimmed = command.trim();
+  if (!trimmed) return "exec command";
+
+  const statements = splitTopLevelShellStatements(trimmed);
+  let activeIndex = 0;
+  while (activeIndex < statements.length - 1) {
+    const stmt = statements[activeIndex].text;
+    if (isEncodingBoilerplate(stmt) || SHELL_DIR_CHANGE_RE.test(stmt)) {
+      activeIndex += 1;
+      continue;
+    }
+    break;
+  }
+
+  const effective =
+    activeIndex > 0 ? trimmed.slice(statements[activeIndex].start).trim() : trimmed;
+  const normalized = (effective || trimmed).replace(/\s+/g, " ").trim();
+  return truncateText(normalized, maxLen);
+}
+
 export function summarizeToolInfo(toolName: string, rawInput: string): string | null {
   const parsed = parseToolInputJson(rawInput);
   const lower = (toolName || "").toLowerCase();
 
-  if (lower === "exec_command" || lower === "bash" || lower.includes("shell")) {
-    const command =
-      readStringField(parsed, ["cmd", "command", "script"]) ||
-      extractJsonStringField(rawInput, ["cmd", "command", "script"]);
+  if (isShellToolName(lower)) {
+    const command = extractShellCommandText(rawInput, parsed);
     if (!command) return "exec command";
-    const first = command.split(/\s+/).filter(Boolean)[0] || "unknown";
-    return `cmd=${first}`;
+    return summarizeShellCommand(command);
   }
 
   if (lower === "write_stdin") {

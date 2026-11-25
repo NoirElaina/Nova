@@ -181,6 +181,10 @@ pub async fn dispatch(
             )
         }
         "get_conversation_plan" => result(nova_core::api::plan::get_conversation_plan(core, arg(&params, "conversationId")?).await),
+        "list_projects" => result(nova_core::api::projects::list_projects(core).await),
+        "create_project" => result(nova_core::api::projects::create_project(core, arg(&params, "name")?, arg(&params, "kind")?, arg(&params, "path")?, arg(&params, "sshHostId")?).await),
+        "update_project" => result(nova_core::api::projects::update_project(core, arg(&params, "projectId")?, arg(&params, "name")?, arg(&params, "pinned")?).await),
+        "delete_project" => result(nova_core::api::projects::delete_project(core, arg(&params, "projectId")?, arg(&params, "deleteConversations")?).await),
         "save_session_file" => result(nova_core::api::session_files::save_session_file(core, arg(&params, "conversationId")?, arg(&params, "filename")?, arg(&params, "content")?, arg(&params, "rawBytes")?).await),
         "list_session_files" => result(nova_core::api::session_files::list_session_files(core, arg(&params, "conversationId")?).await),
         "read_session_file" => result(nova_core::api::session_files::read_session_file(core, arg(&params, "conversationId")?, arg(&params, "filename")?).await),

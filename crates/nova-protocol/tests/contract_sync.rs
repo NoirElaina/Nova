@@ -56,6 +56,8 @@ fn export_all_protocol_types(out_dir: &Path) -> Result<(), ts_rs::ExportError> {
         errors::NovaErrorInfo,
         misc::PermissionRule,
         settings::ProviderProfile,
+        session::ProjectKind,
+        session::ProjectMeta,
         llm::Role,
         misc::RuleKind,
         rpc::ServerCapabilities,

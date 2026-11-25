@@ -1,41 +1,93 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Bot,
+  Clock,
+  Copy,
+  Download,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  ListFilter,
+  MoreHorizontal,
+  MoreVertical,
+  PanelLeft,
+  Pin,
+  Plus,
+  Search,
+  Settings,
+  TerminalSquare,
+  Trash2,
+  Webhook,
+} from "lucide-vue-next";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-
-interface ConversationItem {
-  id: string;
-  title: string;
-  pinnedAt?: number | null;
-}
+import ProjectDialogs from "@/components/layout/ProjectDialogs.vue";
+import type { ConversationMeta, ProjectMeta } from "@/lib/chat-types";
+import type { ProjectSortOrder } from "@/stores/projects";
+import {
+  buildSidebarProjectsView,
+  formatRelativeTime,
+} from "@/features/projects/project-grouping";
+import { emitToast } from "@/lib/toast";
 
 type MainView = "chat" | "hooks" | "agent" | "schedule" | "settings";
 type ConversationExportFormat = "json" | "pdf";
 
+const DEFAULT_VISIBLE_PROJECT_CHATS = 6;
+
 const props = defineProps<{
-  recents: ConversationItem[];
+  recents: ConversationMeta[];
+  projects: ProjectMeta[];
   activeConversationId: string;
+  activeProjectId?: string;
   activeMainView?: MainView;
   exportingConversationId: string | null;
   exportingFormat: ConversationExportFormat | null;
   width?: number;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  sortOrder?: ProjectSortOrder;
+  collapsedProjectIds?: Record<string, boolean>;
+  expandedAllProjectIds?: Record<string, boolean>;
 }>();
 
 const emit = defineEmits<{
   (e: "toggle-sidebar"): void;
+  (e: "go-back"): void;
+  (e: "go-forward"): void;
   (e: "new-chat"): void;
+  (e: "new-chat-in-project", project: ProjectMeta): void;
   (e: "select-conversation", id: string): void;
   (e: "delete-conversation", id: string): void;
   (e: "pin-conversation", id: string, pinned: boolean): void;
   (e: "export-conversation", id: string, format: ConversationExportFormat): void;
   (e: "change-main-view", view: MainView): void;
+  (e: "create-local-project"): void;
+  (e: "rename-project", projectId: string, name: string): void;
+  (e: "delete-project", projectId: string, deleteConversations: boolean): void;
+  (e: "toggle-project-collapsed", projectId: string): void;
+  (e: "toggle-project-expanded-all", projectId: string): void;
+  (e: "toggle-sort-order"): void;
   (e: "resize", width: number): void;
   (e: "resize-end"): void;
 }>();
 
 const sidebarRef = ref<HTMLElement | null>(null);
+const scrollAreaRef = ref<HTMLElement | null>(null);
+
+// 浮层菜单定位状态（Teleport 到 body，避免被侧边栏滚动区裁切）
 const openActionMenuId = ref<string | null>(null);
+const openProjectMenuId = ref<string | null>(null);
+const isAddProjectMenuOpen = ref(false);
+const menuCoords = ref<{ top: number; left: number }>({ top: 0, left: 0 });
+
 const exportDialogConversationId = ref<string | null>(null);
+const settingsProject = ref<ProjectMeta | null>(null);
+const deleteProjectTarget = ref<{ project: ProjectMeta; conversationCount: number } | null>(null);
 
 const isSearchOpen = ref(false);
 const searchKeyword = ref("");
@@ -44,16 +96,42 @@ const searchInputRef = ref<unknown>(null);
 const normalizedSearchKeyword = computed(() => searchKeyword.value.trim().toLocaleLowerCase());
 const hasActiveSearch = computed(() => normalizedSearchKeyword.value.length > 0);
 
-const filteredRecents = computed(() => {
-  const keyword = normalizedSearchKeyword.value;
-  if (!keyword) {
-    return props.recents;
-  }
+const projectsView = computed(() =>
+  buildSidebarProjectsView({
+    projects: props.projects,
+    conversations: props.recents,
+    keyword: searchKeyword.value,
+    sortOrder: props.sortOrder ?? "recent",
+  }),
+);
 
-  return props.recents.filter((item) =>
-    (item.title || "新对话").toLocaleLowerCase().includes(keyword),
-  );
+const firstVisibleConversation = computed<ConversationMeta | null>(() => {
+  if (projectsView.value.ungrouped.length > 0) {
+    return projectsView.value.ungrouped[0];
+  }
+  for (const group of projectsView.value.groups) {
+    if (group.conversations.length > 0) {
+      return group.conversations[0];
+    }
+  }
+  return null;
 });
+
+const totalMatchedConversations = computed(() => {
+  const inGroups = projectsView.value.groups.reduce(
+    (sum, g) => sum + g.conversations.length,
+    0,
+  );
+  return projectsView.value.ungrouped.length + inGroups;
+});
+
+const activeActionConversation = computed(
+  () => props.recents.find((item) => item.id === openActionMenuId.value) ?? null,
+);
+
+const activeMenuProjectGroup = computed(
+  () => projectsView.value.groups.find((g) => g.project.id === openProjectMenuId.value) ?? null,
+);
 
 const resolveSearchInputElement = (): HTMLInputElement | null => {
   const refValue = searchInputRef.value as {
@@ -62,18 +140,9 @@ const resolveSearchInputElement = (): HTMLInputElement | null => {
     select?: () => void;
   } | null;
 
-  if (!refValue) {
-    return null;
-  }
-
-  if (refValue instanceof HTMLInputElement) {
-    return refValue;
-  }
-
-  if (refValue.$el instanceof HTMLInputElement) {
-    return refValue.$el;
-  }
-
+  if (!refValue) return null;
+  if (refValue instanceof HTMLInputElement) return refValue;
+  if (refValue.$el instanceof HTMLInputElement) return refValue.$el;
   return null;
 };
 
@@ -108,24 +177,89 @@ const clearSearch = async () => {
 };
 
 const selectFirstSearchResult = () => {
-  if (filteredRecents.value.length === 0) {
+  const first = firstVisibleConversation.value;
+  if (!first) return;
+  emit("select-conversation", first.id);
+};
+
+const closeAllMenus = () => {
+  openActionMenuId.value = null;
+  openProjectMenuId.value = null;
+  isAddProjectMenuOpen.value = false;
+};
+
+const computeMenuCoords = (
+  anchorEl: HTMLElement | null,
+  menuWidth: number,
+  estimatedHeight: number,
+  alignRightEdge = false,
+) => {
+  if (!anchorEl || typeof window === "undefined") {
+    return { top: 64, left: 16 };
+  }
+  const rect = anchorEl.getBoundingClientRect();
+  const margin = 8;
+  let left = alignRightEdge ? rect.right - menuWidth : rect.right + 4;
+  if (left + menuWidth > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - menuWidth - margin);
+  }
+  if (left < margin) {
+    left = margin;
+  }
+  let top = alignRightEdge ? rect.bottom + 4 : rect.top;
+  if (top + estimatedHeight > window.innerHeight - margin) {
+    top = Math.max(margin, window.innerHeight - estimatedHeight - margin);
+  }
+  return { top, left };
+};
+
+const toggleRecentActionMenu = (event: MouseEvent, id: string) => {
+  if (openActionMenuId.value === id) {
+    closeAllMenus();
     return;
   }
-  emit("select-conversation", filteredRecents.value[0].id);
+  closeAllMenus();
+  menuCoords.value = computeMenuCoords(event.currentTarget as HTMLElement | null, 152, 128, true);
+  openActionMenuId.value = id;
 };
 
-const closeRecentActionMenu = () => {
-  openActionMenuId.value = null;
+const toggleProjectActionMenu = (event: MouseEvent, projectId: string) => {
+  if (openProjectMenuId.value === projectId) {
+    closeAllMenus();
+    return;
+  }
+  closeAllMenus();
+  menuCoords.value = computeMenuCoords(event.currentTarget as HTMLElement | null, 176, 160, false);
+  openProjectMenuId.value = projectId;
 };
 
-const toggleRecentActionMenu = (id: string) => {
-  openActionMenuId.value = openActionMenuId.value === id ? null : id;
+const toggleAddProjectMenu = (event: MouseEvent) => {
+  if (isAddProjectMenuOpen.value) {
+    closeAllMenus();
+    return;
+  }
+  closeAllMenus();
+  menuCoords.value = computeMenuCoords(event.currentTarget as HTMLElement | null, 168, 84, false);
+  isAddProjectMenuOpen.value = true;
 };
 
-const isPinnedConversation = (item: ConversationItem) => Boolean(item.pinnedAt);
+const isPinnedConversation = (item: ConversationMeta) => Boolean(item.pinnedAt);
 
-const exportDialogConversation = computed(() =>
-  props.recents.find((item) => item.id === exportDialogConversationId.value) ?? null,
+const isProjectCollapsed = (projectId: string) =>
+  !hasActiveSearch.value && Boolean(props.collapsedProjectIds?.[projectId]);
+
+const isProjectExpandedAll = (projectId: string) =>
+  hasActiveSearch.value || Boolean(props.expandedAllProjectIds?.[projectId]);
+
+const visibleProjectConversations = (projectId: string, items: ConversationMeta[]) => {
+  if (isProjectExpandedAll(projectId) || items.length <= DEFAULT_VISIBLE_PROJECT_CHATS) {
+    return items;
+  }
+  return items.slice(0, DEFAULT_VISIBLE_PROJECT_CHATS);
+};
+
+const exportDialogConversation = computed(
+  () => props.recents.find((item) => item.id === exportDialogConversationId.value) ?? null,
 );
 
 const isExportingDialogConversation = computed(() =>
@@ -145,36 +279,91 @@ const sidebarItemActiveClass =
   "bg-white text-[#111827] shadow-[0_1px_1px_rgba(15,23,42,0.04)] ring-1 ring-[#e5e7eb] dark:bg-[#2b2b2b] dark:text-[#f5f5f5] dark:ring-[#383838]";
 const sidebarItemIdleClass =
   "text-[#475569] hover:bg-white/70 hover:text-[#111827] dark:text-[#c8c8c8] dark:hover:bg-[#2a2a2a] dark:hover:text-[#f5f5f5]";
-const sidebarSectionClass =
-  "px-2.5 pb-1 pt-3 text-[11px] font-medium uppercase tracking-[0.04em] text-[#8a94a3] dark:text-[#858585]";
 
-const handlePinConversation = (item: ConversationItem) => {
+const topIconButtonClass =
+  "flex h-7 w-7 items-center justify-center rounded-md text-[#64748b] transition-colors hover:bg-white/80 hover:text-[#111827] disabled:pointer-events-none disabled:opacity-35 dark:text-[#9ca3af] dark:hover:bg-[#2b2b2b] dark:hover:text-[#f5f5f5]";
+
+const handlePinConversation = (item: ConversationMeta) => {
   emit("pin-conversation", item.id, !isPinnedConversation(item));
-  closeRecentActionMenu();
+  closeAllMenus();
 };
 
 const openExportDialog = (id: string) => {
   exportDialogConversationId.value = id;
-  closeRecentActionMenu();
+  closeAllMenus();
 };
 
 const closeExportDialog = () => {
-  if (isExportingDialogConversation.value) {
-    return;
-  }
+  if (isExportingDialogConversation.value) return;
   exportDialogConversationId.value = null;
 };
 
 const handleExportConversation = (id: string, format: ConversationExportFormat) => {
-  if (isExportingDialogConversation.value) {
-    return;
-  }
+  if (isExportingDialogConversation.value) return;
   emit("export-conversation", id, format);
 };
 
 const handleDeleteConversation = (id: string) => {
   emit("delete-conversation", id);
-  closeRecentActionMenu();
+  closeAllMenus();
+};
+
+const handleCopyProjectName = async (project: ProjectMeta) => {
+  closeAllMenus();
+  try {
+    await navigator.clipboard.writeText(project.name);
+    emitToast({
+      variant: "success",
+      source: "project-copy",
+      message: `已复制项目名称：${project.name}`,
+    });
+  } catch {
+    emitToast({
+      variant: "error",
+      source: "project-copy",
+      message: "复制项目名称失败。",
+    });
+  }
+};
+
+const handleOpenProjectSettings = (project: ProjectMeta) => {
+  closeAllMenus();
+  settingsProject.value = project;
+};
+
+const handleSaveProjectSettings = (projectId: string, name: string) => {
+  emit("rename-project", projectId, name);
+  settingsProject.value = null;
+};
+
+const handleShowInExplorer = async (project: ProjectMeta) => {
+  closeAllMenus();
+  if (project.kind !== "local") return;
+  try {
+    await revealItemInDir(project.path);
+  } catch (err) {
+    console.error("Failed to reveal project dir:", err);
+    emitToast({
+      variant: "error",
+      source: "project-reveal",
+      message: "无法在文件管理器中打开该项目目录。",
+    });
+  }
+};
+
+const handleRequestDeleteProject = (project: ProjectMeta, conversationCount: number) => {
+  closeAllMenus();
+  deleteProjectTarget.value = { project, conversationCount };
+};
+
+const handleConfirmDeleteProject = (projectId: string, deleteConversations: boolean) => {
+  emit("delete-project", projectId, deleteConversations);
+  deleteProjectTarget.value = null;
+};
+
+const handleCreateLocalProject = () => {
+  closeAllMenus();
+  emit("create-local-project");
 };
 
 const onSearchKeyDown = (event: KeyboardEvent) => {
@@ -210,9 +399,9 @@ const onGlobalKeyDown = (event: KeyboardEvent) => {
     return;
   }
 
-  if (event.key === "Escape" && openActionMenuId.value) {
+  if (event.key === "Escape" && (openActionMenuId.value || openProjectMenuId.value || isAddProjectMenuOpen.value)) {
     event.preventDefault();
-    closeRecentActionMenu();
+    closeAllMenus();
     return;
   }
 
@@ -229,16 +418,22 @@ const onGlobalKeyDown = (event: KeyboardEvent) => {
 };
 
 const onDocumentMouseDown = (event: MouseEvent) => {
-  if (!openActionMenuId.value) {
+  if (!openActionMenuId.value && !openProjectMenuId.value && !isAddProjectMenuOpen.value) {
     return;
   }
 
-  const target = event.target as Node | null;
-  if (target && sidebarRef.value?.contains(target)) {
+  const target = event.target as HTMLElement | null;
+  if (target?.closest("[data-sidebar-popover]")) {
     return;
   }
 
-  closeRecentActionMenu();
+  closeAllMenus();
+};
+
+const onSidebarScroll = () => {
+  if (openActionMenuId.value || openProjectMenuId.value || isAddProjectMenuOpen.value) {
+    closeAllMenus();
+  }
 };
 
 onMounted(() => {
@@ -260,14 +455,12 @@ watch(
   },
 );
 
-// 侧边栏宽度拖拽：按下右缘手柄后按指针位移实时 emit（指针捕获在手柄元素上，
-// 保证拖动到其它区域上方也不会丢事件）；由 App 层持有宽度并持久化。
 const isResizing = ref(false);
 let resizeStartX = 0;
 let resizeStartWidth = 0;
 
 const sidebarWidthStyle = computed(() => ({
-  width: `${props.width ?? 225}px`,
+  width: `${props.width ?? 250}px`,
 }));
 
 const onResizeMove = (event: PointerEvent) => {
@@ -288,7 +481,7 @@ const startResize = (event: PointerEvent) => {
   event.preventDefault();
   (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
   resizeStartX = event.clientX;
-  resizeStartWidth = props.width ?? 225;
+  resizeStartWidth = props.width ?? 250;
   isResizing.value = true;
   document.body.style.cursor = "col-resize";
   document.body.style.userSelect = "none";
@@ -306,64 +499,113 @@ onBeforeUnmount(() => {
     :class="isResizing ? '' : 'transition-all duration-300'"
     :style="sidebarWidthStyle"
   >
-    <div class="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2 py-2 custom-scrollbar">
-      <!-- Top Actions -->
-      <Button variant="ghost" :class="[sidebarItemClass, sidebarItemIdleClass]" @click="emit('new-chat')">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" class="text-[#64748b]"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span>新对话</span>
-      </Button>
-      <Button
-        variant="ghost"
-        :class="[sidebarItemClass, isSearchOpen ? sidebarItemActiveClass : sidebarItemIdleClass]"
-        @click="toggleSearch"
-      >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" class="text-[#64748b]"><circle cx="11" cy="11" r="8" stroke="currentColor" stroke-width="1.8"/><path d="M21 21l-4.35-4.35" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-        <span>搜索</span>
-      </Button>
+    <!-- 顶部工具条：Logo + 折叠侧边栏 + 后退/前进 + 搜索 -->
+    <div class="flex items-center justify-between px-2.5 pt-2.5 pb-1.5">
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          class="flex h-7 w-7 items-center justify-center rounded-md text-[#111827] transition-colors hover:bg-white/80 dark:text-[#f5f5f5] dark:hover:bg-[#2b2b2b]"
+          title="Nova"
+          @click="emit('change-main-view', 'chat')"
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 19V5l12 14V5" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          :class="topIconButtonClass"
+          title="收起侧边栏"
+          aria-label="收起侧边栏"
+          @click="emit('toggle-sidebar')"
+        >
+          <PanelLeft class="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          :class="topIconButtonClass"
+          title="后退"
+          aria-label="后退"
+          :disabled="!canGoBack"
+          @click="emit('go-back')"
+        >
+          <ArrowLeft class="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          :class="topIconButtonClass"
+          title="前进"
+          aria-label="前进"
+          :disabled="!canGoForward"
+          @click="emit('go-forward')"
+        >
+          <ArrowRight class="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          :class="[topIconButtonClass, isSearchOpen ? 'bg-white text-[#111827] shadow-xs ring-1 ring-[#e5e7eb] dark:bg-[#2b2b2b] dark:text-[#f5f5f5] dark:ring-[#383838]' : '']"
+          title="搜索 (Ctrl/Cmd + K)"
+          aria-label="搜索"
+          @click="toggleSearch"
+        >
+          <Search class="h-4 w-4" />
+        </button>
+      </div>
+    </div>
 
-      <div v-if="isSearchOpen" class="px-0.5 pb-1 pt-1">
+    <!-- 主行动按钮 & 导航 & 项目列表滚动区 -->
+    <div
+      ref="scrollAreaRef"
+      class="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2 pb-2 custom-scrollbar"
+      @scroll="onSidebarScroll"
+    >
+      <!-- + 新对话 主按钮 -->
+      <div class="pb-1.5 pt-0.5">
+        <Button
+          variant="ghost"
+          class="h-8 w-full justify-start gap-2 rounded-lg border border-[#dbe3ea] bg-white/85 px-2.5 text-[13px] font-medium text-[#111827] shadow-[0_1px_1px_rgba(15,23,42,0.03)] hover:bg-white dark:border-[#383838] dark:bg-[#262626] dark:text-[#f5f5f5] dark:hover:bg-[#2f2f2f]"
+          @click="emit('new-chat')"
+        >
+          <Plus class="h-4 w-4 text-[#64748b] dark:text-[#a1a1aa]" />
+          <span>新对话</span>
+        </Button>
+      </div>
+
+      <!-- 搜索输入栏 -->
+      <div v-if="isSearchOpen" class="px-0.5 pb-1.5 pt-0.5">
         <div class="relative">
           <Input
             ref="searchInputRef"
             v-model="searchKeyword"
             class="h-8 w-full rounded-lg border border-[#dbe3ea] bg-white px-8 pr-7 text-[13px] text-[#111827] outline-none focus:border-[#94a3b8] dark:border-[#3a3a3a] dark:bg-[#272727] dark:text-[#ececec] dark:focus:border-[#666]"
-            placeholder="搜索会话标题（Enter 打开首条）"
+            placeholder="搜索会话或项目（Enter 打开）"
             @keydown="onSearchKeyDown"
           />
-          <svg class="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#94a3b8]" width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="11" cy="11" r="8" stroke="currentColor" stroke-width="1.8"/><path d="M21 21l-4.35-4.35" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#94a3b8]" />
           <Button
+            v-if="searchKeyword"
             variant="ghost"
             size="icon-sm"
-            v-if="searchKeyword"
             class="absolute right-1.5 top-1/2 h-5 w-5 -translate-y-1/2 rounded-md text-[#94a3b8] hover:bg-[#eef2f7] hover:text-[#334155] dark:hover:bg-[#3a3a3a]"
-            @click="clearSearch"
             title="清除搜索"
+            @click="clearSearch"
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 6 6 18M6 6l12 12" stroke-linecap="round"/></svg>
           </Button>
         </div>
         <div class="mt-1 px-1 text-[11px] text-[#8a94a3] dark:text-[#858585]">
-          <span v-if="hasActiveSearch">匹配 {{ filteredRecents.length }} 条</span>
+          <span v-if="hasActiveSearch">匹配 {{ totalMatchedConversations }} 条会话</span>
           <span v-else>快捷键：Ctrl/Cmd + K</span>
         </div>
       </div>
 
-      <!-- 导航（已根据图片调整为中文标签与顺序） -->
-      <h3 :class="sidebarSectionClass">导航</h3>
-      <Button
-        variant="ghost"
-        :class="[sidebarItemClass, props.activeMainView === 'chat' ? sidebarItemActiveClass : sidebarItemIdleClass]"
-        @click="emit('change-main-view', 'chat')"
-      >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span>聊天</span>
-      </Button>
+      <!-- 一级导航（已按确认方案移除「聊天」，保留三项） -->
       <Button
         variant="ghost"
         :class="[sidebarItemClass, props.activeMainView === 'agent' ? sidebarItemActiveClass : sidebarItemIdleClass]"
         @click="emit('change-main-view', 'agent')"
       >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 2v6h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <Bot class="h-4 w-4 shrink-0 text-[#64748b] dark:text-[#9ca3af]" />
         <span>智能体</span>
       </Button>
       <Button
@@ -371,7 +613,7 @@ onBeforeUnmount(() => {
         :class="[sidebarItemClass, props.activeMainView === 'schedule' ? sidebarItemActiveClass : sidebarItemIdleClass]"
         @click="emit('change-main-view', 'schedule')"
       >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 7v6l4 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <Clock class="h-4 w-4 shrink-0 text-[#64748b] dark:text-[#9ca3af]" />
         <span>定时任务</span>
       </Button>
       <Button
@@ -379,18 +621,45 @@ onBeforeUnmount(() => {
         :class="[sidebarItemClass, props.activeMainView === 'hooks' ? sidebarItemActiveClass : sidebarItemIdleClass]"
         @click="emit('change-main-view', 'hooks')"
       >
-        <!-- 挂钩（复用搜索图标样式） -->
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><circle cx="11" cy="11" r="8" stroke="currentColor" stroke-width="1.8"/><path d="M21 21l-4.35-4.35" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <Webhook class="h-4 w-4 shrink-0 text-[#64748b] dark:text-[#9ca3af]" />
         <span>挂钩</span>
       </Button>
 
-      <!-- Recents -->
-      <h3 :class="sidebarSectionClass">Recents</h3>
+      <!-- Projects 分组头 -->
+      <div class="mt-2.5 flex items-center justify-between px-2 pb-1 pt-1.5">
+        <span class="text-[11px] font-medium tracking-[0.03em] text-[#8a94a3] dark:text-[#858585]">
+          Projects
+        </span>
+        <div class="flex items-center gap-0.5">
+          <button
+            type="button"
+            class="flex h-6 w-6 items-center justify-center rounded-md text-[#8a94a3] transition-colors hover:bg-white/70 hover:text-[#111827] dark:text-[#858585] dark:hover:bg-[#2a2a2a] dark:hover:text-[#f5f5f5]"
+            :title="props.sortOrder === 'name' ? '当前：按名称排序（点击切换为最近活跃）' : '当前：按最近活跃排序（点击切换为按名称）'"
+            @click="emit('toggle-sort-order')"
+          >
+            <ListFilter class="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            data-sidebar-popover
+            class="flex h-6 w-6 items-center justify-center rounded-md text-[#8a94a3] transition-colors hover:bg-white/70 hover:text-[#111827] dark:text-[#858585] dark:hover:bg-[#2a2a2a] dark:hover:text-[#f5f5f5]"
+            :class="isAddProjectMenuOpen ? 'bg-white text-[#111827] dark:bg-[#2b2b2b] dark:text-[#f5f5f5]' : ''"
+            title="新建项目"
+            aria-label="新建项目"
+            @click.stop="toggleAddProjectMenu"
+          >
+            <FolderPlus class="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <!-- 置顶无项目（默认独立工作区）会话 -->
       <div
-        v-for="recent in filteredRecents" 
+        v-for="recent in projectsView.ungrouped"
         :key="recent.id"
         role="button"
         tabindex="0"
+        :aria-label="recent.title || '新对话'"
         class="group relative flex h-8 w-full cursor-pointer select-none items-center gap-2 rounded-md px-2.5 text-left text-[13px] transition-colors"
         :class="recent.id === props.activeConversationId
           ? sidebarItemActiveClass
@@ -399,81 +668,153 @@ onBeforeUnmount(() => {
         @keydown.enter="emit('select-conversation', recent.id)"
         @keydown.space.prevent="emit('select-conversation', recent.id)"
       >
-        <span class="truncate block flex-1">{{ recent.title || "新对话" }}</span>
+        <span class="block min-w-0 flex-1 truncate">{{ recent.title || "新对话" }}</span>
         <span
           v-if="isPinnedConversation(recent)"
           class="h-1.5 w-1.5 flex-shrink-0 rounded-full bg-[#c87b57]"
           aria-label="已置顶"
           title="已置顶"
         />
+        <span
+          v-if="formatRelativeTime(recent.updatedAt)"
+          class="shrink-0 text-[11px] tabular-nums text-[#94a3b8] dark:text-[#787878]"
+          :class="openActionMenuId === recent.id ? 'hidden' : 'group-hover:hidden'"
+        >
+          {{ formatRelativeTime(recent.updatedAt) }}
+        </span>
         <Button
           variant="ghost"
           size="icon-sm"
-          class="h-6 w-6 rounded-md p-1 text-[#94a3b8] transition-all hover:bg-[#eef2f7] hover:text-[#334155] dark:hover:bg-[#3a3a3a]"
-          :class="openActionMenuId === recent.id ? 'opacity-100 bg-white shadow-sm dark:bg-[#3a3a3a]' : 'opacity-0 group-hover:opacity-100 focus:opacity-100'"
+          data-sidebar-popover
+          class="h-6 w-6 shrink-0 rounded-md p-1 text-[#94a3b8] transition-all hover:bg-[#eef2f7] hover:text-[#334155] dark:hover:bg-[#3a3a3a]"
+          :class="openActionMenuId === recent.id ? 'flex bg-white shadow-sm dark:bg-[#3a3a3a]' : 'hidden group-hover:flex focus:flex'"
           title="会话操作"
-          @click.stop="toggleRecentActionMenu(recent.id)"
+          @click.stop="toggleRecentActionMenu($event, recent.id)"
         >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <circle cx="5" cy="12" r="1.8"/>
-            <circle cx="12" cy="12" r="1.8"/>
-            <circle cx="19" cy="12" r="1.8"/>
-          </svg>
+          <MoreHorizontal class="h-3.5 w-3.5" />
         </Button>
+      </div>
+
+      <!-- 项目文件夹分组列表 -->
+      <div v-for="group in projectsView.groups" :key="group.project.id" class="mt-1">
+        <!-- 项目头部行 -->
         <div
-          v-if="openActionMenuId === recent.id"
-          class="absolute right-1 top-8 z-40 w-36 rounded-lg border border-[#e5e7eb] bg-white p-1 text-[12px] shadow-[0_6px_20px_rgba(15,23,42,0.10)] dark:border-[#3b3b3b] dark:bg-[#252525]"
-          @click.stop
+          class="group flex h-8 w-full cursor-pointer select-none items-center gap-1.5 rounded-md px-2 text-[13px] transition-colors"
+          :class="props.activeProjectId === group.project.id && !props.activeConversationId
+            ? sidebarItemActiveClass
+            : 'text-[#475569] hover:bg-white/70 hover:text-[#111827] dark:text-[#b4b4b4] dark:hover:bg-[#2a2a2a] dark:hover:text-[#f5f5f5]'"
+          :title="group.project.path"
+          @click="emit('toggle-project-collapsed', group.project.id)"
         >
-          <button
-            type="button"
-            class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[#334155] hover:bg-[#f3f6fa] dark:text-[#ececec] dark:hover:bg-[#333]"
-            @click.stop="handlePinConversation(recent)"
+          <TerminalSquare
+            v-if="group.project.kind === 'ssh'"
+            class="h-3.5 w-3.5 shrink-0 text-[#64748b] dark:text-[#9ca3af]"
+          />
+          <Folder
+            v-else-if="isProjectCollapsed(group.project.id)"
+            class="h-3.5 w-3.5 shrink-0 text-[#64748b] dark:text-[#9ca3af]"
+          />
+          <FolderOpen
+            v-else
+            class="h-3.5 w-3.5 shrink-0 text-[#64748b] dark:text-[#9ca3af]"
+          />
+
+          <span class="min-w-0 flex-1 truncate font-medium">{{ group.project.name }}</span>
+
+          <!-- Hover 时显示：⋮ 项目菜单 + 新建项目内对话 -->
+          <div
+            class="flex shrink-0 items-center gap-0.5"
+            :class="openProjectMenuId === group.project.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'"
           >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 17v5"/>
-              <path d="M5 17h14"/>
-              <path d="m7 9 5-5 5 5"/>
-              <path d="M12 4v13"/>
-            </svg>
-            <span>{{ isPinnedConversation(recent) ? "取消置顶" : "置顶" }}</span>
-          </button>
-          <button
-            type="button"
-            class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[#334155] hover:bg-[#f3f6fa] dark:text-[#ececec] dark:hover:bg-[#333]"
-            @click.stop="openExportDialog(recent.id)"
+            <button
+              type="button"
+              data-sidebar-popover
+              class="flex h-5 w-5 items-center justify-center rounded text-[#64748b] hover:bg-[#e8edf5] hover:text-[#111827] dark:text-[#9ca3af] dark:hover:bg-[#3a3a3a] dark:hover:text-[#f5f5f5]"
+              title="项目操作"
+              aria-label="项目操作"
+              @click.stop="toggleProjectActionMenu($event, group.project.id)"
+            >
+              <MoreVertical class="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              class="flex h-5 w-5 items-center justify-center rounded text-[#64748b] hover:bg-[#e8edf5] hover:text-[#111827] dark:text-[#9ca3af] dark:hover:bg-[#3a3a3a] dark:hover:text-[#f5f5f5]"
+              title="在该项目下新建对话"
+              aria-label="在该项目下新建对话"
+              @click.stop="emit('new-chat-in-project', group.project)"
+            >
+              <Plus class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <!-- 项目内会话列表 -->
+        <div v-if="!isProjectCollapsed(group.project.id)" class="space-y-0.5">
+          <div
+            v-for="recent in visibleProjectConversations(group.project.id, group.conversations)"
+            :key="recent.id"
+            role="button"
+            tabindex="0"
+            :aria-label="recent.title || '新对话'"
+            class="group relative flex h-8 w-full cursor-pointer select-none items-center gap-2 rounded-md pl-6 pr-2 text-left text-[13px] transition-colors"
+            :class="recent.id === props.activeConversationId
+              ? sidebarItemActiveClass
+              : 'text-[#334155] hover:bg-white/70 hover:text-[#111827] dark:text-[#ccc] dark:hover:bg-[#2a2a2a]'"
+            @click="emit('select-conversation', recent.id)"
+            @keydown.enter="emit('select-conversation', recent.id)"
+            @keydown.space.prevent="emit('select-conversation', recent.id)"
           >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-              <path d="M7 10l5 5 5-5"/>
-              <path d="M12 15V3"/>
-            </svg>
-            <span>导出</span>
-          </button>
-          <div class="my-0.5 h-px bg-[#eef0f3] dark:bg-[#3a3a3a]" />
+            <span class="block min-w-0 flex-1 truncate">{{ recent.title || "新对话" }}</span>
+            <span
+              v-if="isPinnedConversation(recent)"
+              class="h-1.5 w-1.5 flex-shrink-0 rounded-full bg-[#c87b57]"
+              aria-label="已置顶"
+              title="已置顶"
+            />
+            <span
+              v-if="formatRelativeTime(recent.updatedAt)"
+              class="shrink-0 text-[11px] tabular-nums text-[#94a3b8] dark:text-[#787878]"
+              :class="openActionMenuId === recent.id ? 'hidden' : 'group-hover:hidden'"
+            >
+              {{ formatRelativeTime(recent.updatedAt) }}
+            </span>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              data-sidebar-popover
+              class="h-6 w-6 shrink-0 rounded-md p-1 text-[#94a3b8] transition-all hover:bg-[#eef2f7] hover:text-[#334155] dark:hover:bg-[#3a3a3a]"
+              :class="openActionMenuId === recent.id ? 'flex bg-white shadow-sm dark:bg-[#3a3a3a]' : 'hidden group-hover:flex focus:flex'"
+              title="会话操作"
+              @click.stop="toggleRecentActionMenu($event, recent.id)"
+            >
+              <MoreHorizontal class="h-3.5 w-3.5" />
+            </Button>
+          </div>
+
           <button
+            v-if="!hasActiveSearch && group.conversations.length > DEFAULT_VISIBLE_PROJECT_CHATS"
             type="button"
-            class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[#dc2626] hover:bg-[#fef2f2] dark:hover:bg-[#3a2924]"
-            @click.stop="handleDeleteConversation(recent.id)"
+            class="flex h-7 w-full items-center rounded-md pl-6 pr-2 text-left text-[12px] text-[#8a94a3] transition-colors hover:bg-white/60 hover:text-[#334155] dark:text-[#858585] dark:hover:bg-[#2a2a2a] dark:hover:text-[#d4d4d4]"
+            @click="emit('toggle-project-expanded-all', group.project.id)"
           >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 6h18"/>
-              <path d="M8 6V4h8v2"/>
-              <path d="M19 6l-1 14H6L5 6"/>
-              <path d="M10 11v6M14 11v6"/>
-            </svg>
-            <span>删除</span>
+            {{ isProjectExpandedAll(group.project.id) ? "收起" : `See all (${group.conversations.length})` }}
           </button>
         </div>
       </div>
-      <div v-if="filteredRecents.length === 0" class="px-2.5 py-1.5 text-[13px] text-[#8a94a3]">
-        {{ hasActiveSearch ? '未找到匹配会话' : '暂无历史会话' }}
-      </div>
 
+      <div
+        v-if="projectsView.ungrouped.length === 0 && projectsView.groups.length === 0"
+        class="px-2.5 py-2 text-[12.5px] text-[#8a94a3] dark:text-[#858585]"
+      >
+        {{ hasActiveSearch ? "未找到匹配会话或项目" : "暂无历史会话" }}
+      </div>
     </div>
 
-    <!-- User Profile -->
-    <div @click="emit('change-main-view', 'settings')" class="flex cursor-pointer items-center justify-between border-t border-[#dfe6ee] px-2.5 py-2 transition-colors hover:bg-white/70 dark:border-[#333] dark:hover:bg-[#2d2d2d]">
+    <!-- 底部设置栏（按确认方案保留原样式） -->
+    <div
+      class="flex cursor-pointer items-center justify-between border-t border-[#dfe6ee] px-2.5 py-2 transition-colors hover:bg-white/70 dark:border-[#333] dark:hover:bg-[#2d2d2d]"
+      @click="emit('change-main-view', 'settings')"
+    >
       <div class="flex items-center gap-2">
         <div class="flex h-7 w-7 items-center justify-center rounded-full bg-[#2f343b] text-[13px] font-medium text-white">N</div>
         <div class="flex flex-col">
@@ -489,6 +830,118 @@ onBeforeUnmount(() => {
         </Button>
       </div>
     </div>
+
+    <!-- Teleported 浮层菜单：新建项目 / SSH Host -->
+    <Teleport to="body">
+      <div
+        v-if="isAddProjectMenuOpen"
+        data-sidebar-popover
+        class="fixed z-[90] w-52 rounded-lg border border-[#e5e7eb] bg-white p-1 text-[12.5px] shadow-[0_8px_24px_rgba(15,23,42,0.12)] dark:border-[#3b3b3b] dark:bg-[#252525]"
+        :style="{ top: `${menuCoords.top}px`, left: `${menuCoords.left}px` }"
+        @click.stop
+      >
+        <button
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[#334155] hover:bg-[#f3f6fa] dark:text-[#ececec] dark:hover:bg-[#333]"
+          @click="handleCreateLocalProject"
+        >
+          <FolderPlus class="h-3.5 w-3.5 text-[#64748b] dark:text-[#9ca3af]" />
+          <span>新建项目...</span>
+        </button>
+        <button
+          type="button"
+          disabled
+          aria-disabled="true"
+          title="SSH 远程主机功能暂未开放"
+          class="flex w-full cursor-not-allowed items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[#94a3b8] opacity-60 dark:text-[#6b7280]"
+        >
+          <TerminalSquare class="h-3.5 w-3.5 shrink-0" />
+          <span class="flex-1 truncate">SSH 远程主机...</span>
+          <span class="text-[10.5px]">暂未开放</span>
+        </button>
+      </div>
+
+      <!-- Teleported 浮层菜单：项目操作 ⋮ -->
+      <div
+        v-if="activeMenuProjectGroup"
+        data-sidebar-popover
+        class="fixed z-[90] w-48 rounded-lg border border-[#e5e7eb] bg-white p-1 text-[12.5px] shadow-[0_8px_24px_rgba(15,23,42,0.12)] dark:border-[#3b3b3b] dark:bg-[#252525]"
+        :style="{ top: `${menuCoords.top}px`, left: `${menuCoords.left}px` }"
+        @click.stop
+      >
+        <button
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[#334155] hover:bg-[#f3f6fa] dark:text-[#ececec] dark:hover:bg-[#333]"
+          @click="handleCopyProjectName(activeMenuProjectGroup.project)"
+        >
+          <Copy class="h-3.5 w-3.5 text-[#64748b] dark:text-[#9ca3af]" />
+          <span>复制项目名称</span>
+        </button>
+        <button
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[#334155] hover:bg-[#f3f6fa] dark:text-[#ececec] dark:hover:bg-[#333]"
+          @click="handleOpenProjectSettings(activeMenuProjectGroup.project)"
+        >
+          <Settings class="h-3.5 w-3.5 text-[#64748b] dark:text-[#9ca3af]" />
+          <span>项目设置</span>
+        </button>
+        <button
+          v-if="activeMenuProjectGroup.project.kind === 'local'"
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[#334155] hover:bg-[#f3f6fa] dark:text-[#ececec] dark:hover:bg-[#333]"
+          @click="handleShowInExplorer(activeMenuProjectGroup.project)"
+        >
+          <FolderOpen class="h-3.5 w-3.5 text-[#c88a32]" />
+          <span>在文件管理器中显示</span>
+        </button>
+        <div class="my-0.5 h-px bg-[#eef0f3] dark:bg-[#3a3a3a]" />
+        <button
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[#dc2626] hover:bg-[#fef2f2] dark:hover:bg-[#3a2924]"
+          @click="handleRequestDeleteProject(activeMenuProjectGroup.project, activeMenuProjectGroup.totalCount)"
+        >
+          <Trash2 class="h-3.5 w-3.5" />
+          <span>删除项目</span>
+        </button>
+      </div>
+
+      <!-- Teleported 浮层菜单：会话操作 ... -->
+      <div
+        v-if="activeActionConversation"
+        data-sidebar-popover
+        class="fixed z-[90] w-36 rounded-lg border border-[#e5e7eb] bg-white p-1 text-[12px] shadow-[0_6px_20px_rgba(15,23,42,0.10)] dark:border-[#3b3b3b] dark:bg-[#252525]"
+        :style="{ top: `${menuCoords.top}px`, left: `${menuCoords.left}px` }"
+        @click.stop
+      >
+        <button
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[#334155] hover:bg-[#f3f6fa] dark:text-[#ececec] dark:hover:bg-[#333]"
+          @click="handlePinConversation(activeActionConversation)"
+        >
+          <Pin class="h-3.5 w-3.5" />
+          <span>{{ isPinnedConversation(activeActionConversation) ? "取消置顶" : "置顶" }}</span>
+        </button>
+        <button
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[#334155] hover:bg-[#f3f6fa] dark:text-[#ececec] dark:hover:bg-[#333]"
+          @click="openExportDialog(activeActionConversation.id)"
+        >
+          <Download class="h-3.5 w-3.5" />
+          <span>导出</span>
+        </button>
+        <div class="my-0.5 h-px bg-[#eef0f3] dark:bg-[#3a3a3a]" />
+        <button
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[#dc2626] hover:bg-[#fef2f2] dark:hover:bg-[#3a2924]"
+          @click="handleDeleteConversation(activeActionConversation.id)"
+        >
+          <Trash2 class="h-3.5 w-3.5" />
+          <span>删除</span>
+        </button>
+      </div>
+    </Teleport>
+
+    <!-- 导出格式选择弹窗 -->
     <Teleport to="body">
       <Transition name="export-backdrop">
         <div
@@ -577,7 +1030,17 @@ onBeforeUnmount(() => {
       </Transition>
     </Teleport>
 
-    <!-- 右缘拖拽手柄：调整侧边栏宽度。命中区 12px 横跨边界，视觉线仅 2px。 -->
+    <!-- 项目设置 / 删除项目弹窗 -->
+    <ProjectDialogs
+      :settings-project="settingsProject"
+      :delete-target="deleteProjectTarget"
+      @close-settings="settingsProject = null"
+      @save-settings="handleSaveProjectSettings"
+      @close-delete="deleteProjectTarget = null"
+      @confirm-delete="handleConfirmDeleteProject"
+    />
+
+    <!-- 右缘拖拽手柄：调整侧边栏宽度 -->
     <div
       class="absolute -right-1.5 top-0 z-40 h-full w-3 cursor-col-resize"
       title="拖动调整侧边栏宽度"

@@ -42,6 +42,8 @@ export type {
   AgentMode,
   ConversationMeta,
   ConversationUsageSummary,
+  ProjectKind,
+  ProjectMeta,
   TurnTrace,
   WireCallTrace,
 } from "./protocol";

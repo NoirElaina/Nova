@@ -32,7 +32,7 @@ pub fn derive_title_from_message(content: &str) -> String {
     }
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 3;
 
 fn history_db_path(core: &Core) -> PathBuf {
     core.config().data_dir().join("history.db")
@@ -318,6 +318,63 @@ async fn run_migrations(pool: &SqlitePool, db_path: &Path) -> Result<(), String>
             .map_err(|e| e.to_string())?;
     }
 
+    if current_version < 3 {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'local',
+                path TEXT NOT NULL,
+                ssh_host_id TEXT,
+                pinned_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_projects_kind_path
+                ON projects(kind, path);
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if !has_table_column(&mut tx, "conversations", "project_id").await? {
+            sqlx::query("ALTER TABLE conversations ADD COLUMN project_id TEXT")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_conversations_project
+             ON conversations(project_id)",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let default_ws = db_path.parent().map(|p| p.join("workspace"));
+        crate::agent::session::projects::backfill_projects_in_tx(&mut tx, default_ws.as_deref())
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO schema_migrations (version, name, applied_at)
+             VALUES (3, '003_projects_and_conversation_grouping', ?)
+             ON CONFLICT(version) DO NOTHING",
+        )
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        sqlx::query("PRAGMA user_version = 3")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -517,12 +574,31 @@ pub async fn create_conversation(
         .filter(|t| !t.is_empty())
         .unwrap_or_default();
 
+    let default_root = crate::services::workspace::default_workspace_root(core).ok();
     // 没传 workspace_path 或传空，就用内置默认工作区（app_data/workspace）下的独立子目录。
-    let ws_path = match workspace_path
+    let (ws_path, project_id) = match workspace_path
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
     {
-        Some(p) => p,
+        Some(p) => {
+            if crate::agent::session::projects::is_default_isolated_workspace(
+                &p,
+                default_root.as_deref(),
+            ) {
+                (p, None)
+            } else {
+                let normalized =
+                    crate::agent::session::projects::normalize_local_path_for_matching(&p);
+                let resolved_path = if normalized.is_empty() { p } else { normalized };
+                let proj_id = crate::agent::session::projects::ensure_local_project_for_path(
+                    &pool,
+                    &resolved_path,
+                    now,
+                )
+                .await?;
+                (resolved_path, Some(proj_id))
+            }
+        }
         None => {
             let base = crate::services::workspace::default_workspace_root(core)?;
             let conv_dir = base.join(&id);
@@ -530,19 +606,24 @@ pub async fn create_conversation(
                 .map_err(|e| format!("创建对话工作区失败: {}", e))?;
             let canonical = conv_dir.canonicalize()
                 .map_err(|e| format!("无法解析对话工作区: {}", e))?;
-            crate::services::workspace::display_path_string(&canonical)
+            (
+                crate::services::workspace::display_path_string(&canonical),
+                None,
+            )
         }
     };
 
     // 会话元数据单行写入；消息内容后续由会话事件日志承担。
     sqlx::query(
-        "INSERT INTO conversations (id, title, created_at, updated_at, workspace_path) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO conversations (id, title, created_at, updated_at, workspace_path, project_id)
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&conv_title)
     .bind(now)
     .bind(now)
     .bind(&ws_path)
+    .bind(&project_id)
     .execute(&pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -556,6 +637,7 @@ pub async fn create_conversation(
         updated_at: now,
         pinned_at: None,
         workspace_path: Some(ws_path),
+        project_id,
         active_agent_id: None,
     })
 }
@@ -572,6 +654,7 @@ pub async fn list_conversations(core: &Core) -> Result<Vec<ConversationMeta>, St
             c.updated_at,
             c.pinned_at,
             c.workspace_path,
+            c.project_id,
             c.active_agent_id
         FROM conversations c
         ORDER BY
@@ -597,6 +680,9 @@ pub async fn list_conversations(core: &Core) -> Result<Vec<ConversationMeta>, St
                 updated_at: row.get::<i64, _>("updated_at"),
                 pinned_at: row.get::<Option<i64>, _>("pinned_at"),
                 workspace_path: ws_path,
+                project_id: row
+                    .get::<Option<String>, _>("project_id")
+                    .filter(|v| !v.trim().is_empty()),
                 active_agent_id: row
                     .get::<Option<String>, _>("active_agent_id")
                     .filter(|v| !v.trim().is_empty()),
@@ -799,6 +885,17 @@ pub async fn refresh_conversation_activity(
         .execute(&pool)
         .await
         .map_err(|e| e.to_string())?;
+
+    sqlx::query(
+        "UPDATE projects
+         SET updated_at = MAX(updated_at, ?)
+         WHERE id = (SELECT project_id FROM conversations WHERE id = ?)",
+    )
+    .bind(now)
+    .bind(conversation_id)
+    .execute(&pool)
+    .await
+    .map_err(|e| e.to_string())?;
 
     let Some(text) = user_text.map(str::trim).filter(|t| !t.is_empty()) else {
         return Ok(());
@@ -1072,7 +1169,7 @@ mod tests {
 
         assert_eq!(user_version, LATEST_SCHEMA_VERSION);
         assert_eq!(foreign_keys, 1);
-        assert_eq!(migration_versions, vec![1, 2]);
+        assert_eq!(migration_versions, vec![1, 2, 3]);
 
         close_history_pool(&core).await;
     }

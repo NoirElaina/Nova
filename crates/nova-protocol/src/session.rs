@@ -2,6 +2,39 @@ use ts_rs::TS;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "protocol.ts")]
+pub enum ProjectKind {
+    Local,
+    Ssh,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "protocol.ts")]
+pub struct ProjectMeta {
+    // 项目唯一 ID。
+    pub id: String,
+    // 项目展示名称。
+    pub name: String,
+    // 项目类型（local / ssh）。
+    pub kind: ProjectKind,
+    // 工作区目录路径（本地绝对路径或远端 POSIX 路径）。
+    pub path: String,
+    // 关联的 SSH 主机 ID（仅 ssh 项目非空）。
+    pub ssh_host_id: Option<String>,
+    // 置顶时间（unix 秒），为空表示未置顶。
+    #[ts(type = "number | null")]
+    pub pinned_at: Option<i64>,
+    // 创建时间（unix 秒）。
+    #[ts(type = "number")]
+    pub created_at: i64,
+    // 最近更新时间（unix 秒）。
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "protocol.ts")]
@@ -18,6 +51,9 @@ pub struct ConversationMeta {
     pub pinned_at: Option<i64>,
     // 该会话绑定的项目工作区目录绝对路径，为空表示用内置默认工作区。
     pub workspace_path: Option<String>,
+    // 该会话所属项目分组 ID（为空表示无项目/默认独立工作区会话）。
+    #[serde(default)]
+    pub project_id: Option<String>,
     // 该会话挂载的智能体套件 id，为空表示默认 Nova。
     pub active_agent_id: Option<String>,
 }

@@ -96,7 +96,7 @@ export type Content = string | Array<ContentBlock>;
 
 export type ContentBlock = { "type": "text", text: string, } | { "type": "thinking", thinking: string, signature: string, } | { "type": "image", source: ImageSource, } | { "type": "tool_use", id: string, name: string, input: JsonValue, } | { "type": "tool_result", tool_use_id: string, is_error: boolean, content: Array<ContentBlock>, };
 
-export type ConversationMeta = { id: string, title: string, updatedAt: number, pinnedAt: number | null, workspacePath: string | null, activeAgentId: string | null, };
+export type ConversationMeta = { id: string, title: string, updatedAt: number, pinnedAt: number | null, workspacePath: string | null, projectId: string | null, activeAgentId: string | null, };
 
 /**
  * 会话 plan 元信息，返回给前端展示。
@@ -203,6 +203,10 @@ export type PermissionRule = { kind: RuleKind,
  * 操作签名（与审批描述符 signature 同一归一化规则）。
  */
 signature: string, createdAtMs: number, };
+
+export type ProjectKind = "local" | "ssh";
+
+export type ProjectMeta = { id: string, name: string, kind: ProjectKind, path: string, sshHostId: string | null, pinnedAt: number | null, createdAt: number, updatedAt: number, };
 
 export type ProviderProfile = { displayName: string, apiFormat: string, apiKey: string, baseUrl: string, model: string, anthropicThinkingEnabled: boolean, anthropicThinkingBudgetTokens: number | null, stopSequences: Array<string>, };
 

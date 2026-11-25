@@ -7,9 +7,9 @@ const SIDEBAR_WIDTH_STORAGE_KEY = "nova.ui.sidebarWidth";
 const DRAWER_WIDTH_STORAGE_KEY = "nova.ui.drawerWidth";
 
 /** 侧边栏宽度限制（px） */
-export const SIDEBAR_MIN_WIDTH = 140;
-export const SIDEBAR_MAX_WIDTH = 180;
-export const SIDEBAR_DEFAULT_WIDTH = 160;
+export const SIDEBAR_MIN_WIDTH = 200;
+export const SIDEBAR_MAX_WIDTH = 360;
+export const SIDEBAR_DEFAULT_WIDTH = 250;
 
 /** 工作区抽屉宽度限制（px）；默认取窗口宽度的 48%，限制在合理区间。 */
 export const DRAWER_MIN_WIDTH = 360;

@@ -32,6 +32,7 @@ const {
   currentTurnToolExecutionLogs,
   activeConversationId,
   activeWorkspacePath,
+  setDraftWorkspacePath,
   conversationFiles,
   pendingAgentBundleId,
   chatScreenRef,
@@ -187,7 +188,7 @@ onBeforeUnmount(() => {
         :workspacePath="activeWorkspacePath"
         :conversationId="activeConversationId"
         :activeAgent="displayAgent"
-        @update:workspacePath="activeWorkspacePath = $event"
+        @update:workspacePath="setDraftWorkspacePath"
         @send="handleSendMessage"
         @remove-agent="removeConversationAgent"
       />

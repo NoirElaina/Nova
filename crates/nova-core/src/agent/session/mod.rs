@@ -6,6 +6,7 @@
 pub mod events;
 pub mod history;
 pub mod projection;
+pub mod projects;
 pub mod store;
 pub mod types;
 
@@ -15,5 +16,6 @@ pub use store::{
     StoredEvent,
 };
 pub use history::*;
+pub use projects::*;
 pub use types::*;
 

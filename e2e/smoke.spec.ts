@@ -12,12 +12,23 @@ test.describe("Nova Desktop UI smoke (Mock Tauri IPC)", () => {
       const listeners = new Map<string, Map<number, number>>();
 
       const state: {
+        projects: Array<{
+          id: string;
+          name: string;
+          kind: "local" | "ssh";
+          path: string;
+          sshHostId: string | null;
+          pinnedAt: number | null;
+          createdAt: number;
+          updatedAt: number;
+        }>;
         conversations: Array<{
           id: string;
           title: string;
           updatedAt: number;
           pinnedAt: number | null;
           workspacePath: string | null;
+          projectId: string | null;
           activeAgentId: string | null;
         }>;
         messagesByConv: Record<
@@ -31,6 +42,18 @@ test.describe("Nova Desktop UI smoke (Mock Tauri IPC)", () => {
           }>
         >;
       } = {
+        projects: [
+          {
+            id: "proj-smoke-1",
+            name: "NovaSmoke",
+            kind: "local",
+            path: "D:/Smoke/NovaSmoke",
+            sshHostId: null,
+            pinnedAt: null,
+            createdAt: Math.floor(Date.now() / 1000) - 3600,
+            updatedAt: Math.floor(Date.now() / 1000) - 600,
+          },
+        ],
         conversations: [],
         messagesByConv: {},
       };
@@ -125,17 +148,56 @@ test.describe("Nova Desktop UI smoke (Mock Tauri IPC)", () => {
               return 128000;
             case "estimate_text_tokens":
               return Math.ceil(String(args.text ?? "").length / 4);
+            case "list_projects":
+              return state.projects;
+            case "create_project": {
+              const p = {
+                id: `proj-smoke-${state.projects.length + 1}`,
+                name: String(args.name || "Project"),
+                kind: (args.kind as "local" | "ssh") ?? "local",
+                path: String(args.path ?? ""),
+                sshHostId: (args.sshHostId as string | null) ?? null,
+                pinnedAt: null,
+                createdAt: Math.floor(Date.now() / 1000),
+                updatedAt: Math.floor(Date.now() / 1000),
+              };
+              state.projects.unshift(p);
+              return p;
+            }
+            case "update_project": {
+              const target = state.projects.find((p) => p.id === args.projectId);
+              if (target && typeof args.name === "string") {
+                target.name = args.name;
+              }
+              return target ?? null;
+            }
+            case "delete_project": {
+              state.projects = state.projects.filter((p) => p.id !== args.projectId);
+              if (args.deleteConversations) {
+                state.conversations = state.conversations.filter((c) => c.projectId !== args.projectId);
+              } else {
+                state.conversations = state.conversations.map((c) =>
+                  c.projectId === args.projectId ? { ...c, projectId: null } : c,
+                );
+              }
+              return null;
+            }
             case "list_conversations":
               return state.conversations;
             case "create_conversation": {
               const id = `conv-smoke-${nextConvSeq++}`;
               const title = String(args.title || "Smoke Chat").slice(0, 40);
+              const wsPath = (args.workspacePath as string | null) ?? null;
+              const matchedProject = wsPath
+                ? state.projects.find((p) => p.path === wsPath)
+                : undefined;
               const conv = {
                 id,
                 title,
-                updatedAt: Date.now(),
+                updatedAt: Math.floor(Date.now() / 1000),
                 pinnedAt: null,
-                workspacePath: (args.workspacePath as string | null) ?? null,
+                workspacePath: wsPath,
+                projectId: matchedProject?.id ?? null,
                 activeAgentId: null,
               };
               state.conversations.unshift(conv);
@@ -285,8 +347,10 @@ test.describe("Nova Desktop UI smoke (Mock Tauri IPC)", () => {
     await composer.fill("Hello Nova smoke test");
     await composer.press("Enter");
 
+    await expect(page.getByText("Projects", { exact: true })).toBeVisible();
+    await expect(page.getByText("NovaSmoke", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Hello Nova smoke test" })).toBeVisible();
-    await expect(page.getByRole("main").getByText("Hello Nova smoke test")).toBeVisible();
+    await expect(page.locator(".user-message-text").getByText("Hello Nova smoke test")).toBeVisible();
     await expect(page.getByRole("main").getByText("Mock assistant response for E2E smoke.")).toBeVisible();
 
     // 校验其他核心路由页签可正常挂载渲染且无未捕获 JS 异常

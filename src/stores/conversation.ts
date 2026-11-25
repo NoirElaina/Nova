@@ -17,6 +17,7 @@ export const useConversationStore = defineStore("conversation", () => {
   const conversations = ref<ConversationMeta[]>([]);
   const activeConversationId = ref<string>("");
   const activeWorkspacePath = ref<string>("");
+  const activeProjectId = ref<string>("");
   const conversationFiles = ref<SessionFileMeta[]>([]);
   const isSidebarOpen = ref<boolean>(true);
   const mainView = ref<MainView>("chat");
@@ -57,6 +58,7 @@ export const useConversationStore = defineStore("conversation", () => {
 
   function newChat() {
     activeConversationId.value = "";
+    activeProjectId.value = "";
     mainView.value = "chat";
     pendingAgentBundleId.value = null;
     conversationFiles.value = [];
@@ -86,10 +88,16 @@ export const useConversationStore = defineStore("conversation", () => {
     activeWorkspacePath.value = path;
   }
 
+  function setProjectContext(projectId: string, workspacePath: string) {
+    activeProjectId.value = projectId;
+    activeWorkspacePath.value = workspacePath;
+  }
+
   return {
     conversations,
     activeConversationId,
     activeWorkspacePath,
+    activeProjectId,
     conversationFiles,
     isSidebarOpen,
     mainView,
@@ -102,5 +110,6 @@ export const useConversationStore = defineStore("conversation", () => {
     pinConversation,
     setMainView,
     setWorkspacePath,
+    setProjectContext,
   };
 });

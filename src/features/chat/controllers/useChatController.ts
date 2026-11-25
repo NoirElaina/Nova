@@ -22,15 +22,19 @@ import { filterToolEntriesForSegments } from "../utils/assistant-transcript";
 import { useConversationStore } from "@/stores/conversation";
 import { useAgentSessionStore } from "@/stores/agentSession";
 import { useComposerStore } from "@/stores/composer";
+import { useProjectsStore } from "@/stores/projects";
+import type { ProjectMeta } from "@/lib/chat-types";
 
 function createChatController() {
   const conversationStore = useConversationStore();
   const agentSessionStore = useAgentSessionStore();
   const composerStore = useComposerStore();
+  const projectsStore = useProjectsStore();
 
   const {
     activeConversationId,
     activeWorkspacePath,
+    activeProjectId,
     conversations,
     conversationFiles,
     pendingAgentBundleId,
@@ -136,6 +140,7 @@ function createChatController() {
   const conversationOps = createConversationOperations({
     activeConversationId,
     activeWorkspacePath,
+    activeProjectId,
     agentMode,
     conversations,
     conversationFiles,
@@ -180,6 +185,18 @@ function createChatController() {
     await conversationOps.handleNewChat();
   }
 
+  async function handleNewChatInProject(project: ProjectMeta) {
+    mainView.value = "chat";
+    agentSessionStore.dismissChatError();
+    pendingAgentBundleId.value = null;
+    await conversationOps.handleNewChatInProject(project);
+  }
+
+  async function handleDeleteProject(projectId: string, deleteConversations: boolean) {
+    agentSessionStore.dismissChatError();
+    return conversationOps.handleDeleteProject(projectId, deleteConversations);
+  }
+
   /** 智能体页点「启用」：不建会话，只暂存智能体并回到欢迎页；首次发送时才创建对话并挂载。 */
   async function handleLaunchAgentConversation(bundleId: string) {
     mainView.value = "chat";
@@ -190,6 +207,19 @@ function createChatController() {
 
   function clearPendingAgent() {
     pendingAgentBundleId.value = null;
+  }
+
+  function setDraftWorkspacePath(path: string) {
+    const trimmed = path.trim();
+    activeWorkspacePath.value = trimmed;
+    if (!trimmed) {
+      activeProjectId.value = "";
+      return;
+    }
+    const normalize = (value: string) => value.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const targetKey = normalize(trimmed);
+    const matched = projectsStore.projects.find((p) => normalize(p.path) === targetKey);
+    activeProjectId.value = matched?.id ?? "";
   }
 
   async function handleSelectConversation(id: string) {
@@ -233,15 +263,21 @@ function createChatController() {
   }
 
   onMounted(async () => {
-    await conversationOps.refreshConversations();
+    await Promise.all([
+      conversationOps.refreshConversations(),
+      projectsStore.loadProjects(),
+    ]);
     const startupConversationId = conversations.value[0]?.id ?? "";
-    if (startupConversationId) {
+    if (startupConversationId && !activeConversationId.value) {
       await conversationOps.loadConversation(startupConversationId);
     }
 
     try {
       unlistenDaemonConnected = await listen("daemon-connected", async () => {
-        await conversationOps.refreshConversations();
+        await Promise.all([
+          conversationOps.refreshConversations(),
+          projectsStore.loadProjects(),
+        ]);
         const startupConversationId = conversations.value[0]?.id ?? "";
         if (startupConversationId && !activeConversationId.value) {
           await conversationOps.loadConversation(startupConversationId);
@@ -359,6 +395,7 @@ function createChatController() {
     conversations,
     activeConversationId,
     activeWorkspacePath,
+    activeProjectId,
     pendingQuestion,
     pendingPermissionRequestId,
     pendingUploads,
@@ -386,8 +423,11 @@ function createChatController() {
     handlePendingQuestionSubmit: sendOps.handlePendingQuestionSubmit,
     handlePendingQuestionSkip: sendOps.handlePendingQuestionSkip,
     handleNewChat,
+    handleNewChatInProject,
+    setDraftWorkspacePath,
     handleSelectConversation,
     handleDeleteConversation,
+    handleDeleteProject,
     handlePinConversation: conversationOps.handlePinConversation,
     handleChangeMainView,
     isCompacting,

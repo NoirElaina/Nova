@@ -2,6 +2,7 @@ import { createRouter, createWebHashHistory } from "vue-router";
 import MainLayout from "@/views/MainLayout.vue";
 import ChatView from "@/views/ChatView.vue";
 import { useConversationStore, type MainView } from "@/stores/conversation";
+import { useLayoutStore } from "@/stores/layout";
 
 export const router = createRouter({
   history: createWebHashHistory(),
@@ -44,6 +45,8 @@ export const router = createRouter({
 router.afterEach((to) => {
   try {
     const conversationStore = useConversationStore();
+    const layoutStore = useLayoutStore();
+    layoutStore.recordRouteVisit(to.fullPath);
     const routeName = (to.name as string) || "chat";
     if (["chat", "hooks", "agent", "schedule", "settings"].includes(routeName)) {
       conversationStore.setMainView(routeName as MainView);

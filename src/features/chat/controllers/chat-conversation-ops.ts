@@ -4,6 +4,7 @@ import type {
   AgentMode,
   ChatMessage,
   ConversationMeta,
+  ProjectMeta,
 } from "../../../lib/chat-types";
 import {
   appendPlainChatMessage,
@@ -19,10 +20,13 @@ import { clearSubagents } from "../services/subagents";
 import { isScheduledConversationTitle } from "./chat-controller-types";
 import { useAgentSessionStore } from "@/stores/agentSession";
 import { useComposerStore } from "@/stores/composer";
+import { useLayoutStore } from "@/stores/layout";
+import { useProjectsStore } from "@/stores/projects";
 
 export type ConversationOpsDeps = {
   activeConversationId: Ref<string>;
   activeWorkspacePath: Ref<string>;
+  activeProjectId: Ref<string>;
   agentMode: Ref<AgentMode>;
   conversations: Ref<ConversationMeta[]>;
   conversationFiles: Ref<SessionFileMeta[]>;
@@ -33,6 +37,7 @@ export function createConversationOperations(deps: ConversationOpsDeps) {
   const {
     activeConversationId,
     activeWorkspacePath,
+    activeProjectId,
     conversations,
     conversationFiles,
     hasConversationContent,
@@ -40,6 +45,8 @@ export function createConversationOperations(deps: ConversationOpsDeps) {
 
   const sessionStore = useAgentSessionStore();
   const composerStore = useComposerStore();
+  const layoutStore = useLayoutStore();
+  const projectsStore = useProjectsStore();
   const isCreatingNewChat = ref(false);
 
   async function refreshConversationFiles(conversationId: string) {
@@ -66,6 +73,17 @@ export function createConversationOperations(deps: ConversationOpsDeps) {
       conversations.value = (items || []).filter(
         (item) => !isScheduledConversationTitle(item.title),
       );
+      if (activeConversationId.value) {
+        const activeMeta = conversations.value.find((c) => c.id === activeConversationId.value);
+        if (activeMeta) {
+          if (!activeWorkspacePath.value && activeMeta.workspacePath) {
+            activeWorkspacePath.value = activeMeta.workspacePath;
+          }
+          if (!activeProjectId.value && activeMeta.projectId) {
+            activeProjectId.value = activeMeta.projectId;
+          }
+        }
+      }
     } catch (err) {
       console.error("Failed to list conversations:", err);
     }
@@ -75,7 +93,8 @@ export function createConversationOperations(deps: ConversationOpsDeps) {
     try {
       const conv = await createConversation(seedTitle, activeWorkspacePath.value || undefined);
       activeWorkspacePath.value = conv.workspacePath || "";
-      await refreshConversations();
+      activeProjectId.value = conv.projectId || "";
+      await Promise.all([refreshConversations(), projectsStore.loadProjects()]);
       return conv.id;
     } catch (err) {
       console.error("Failed to create conversation:", err);
@@ -99,6 +118,7 @@ export function createConversationOperations(deps: ConversationOpsDeps) {
     activeConversationId.value = targetConversationId;
     const conversationMeta = conversations.value.find((c) => c.id === targetConversationId);
     activeWorkspacePath.value = conversationMeta?.workspacePath || "";
+    activeProjectId.value = conversationMeta?.projectId || "";
     composerStore.clearUploads();
 
     try {
@@ -132,6 +152,7 @@ export function createConversationOperations(deps: ConversationOpsDeps) {
   function clearAllSessionState() {
     activeConversationId.value = "";
     activeWorkspacePath.value = "";
+    activeProjectId.value = "";
     composerStore.clearUploads();
     conversationFiles.value = [];
     sessionStore.clearActiveTurnRuntime();
@@ -148,6 +169,19 @@ export function createConversationOperations(deps: ConversationOpsDeps) {
     isCreatingNewChat.value = true;
     try {
       clearAllSessionState();
+    } finally {
+      isCreatingNewChat.value = false;
+    }
+  }
+
+  async function handleNewChatInProject(project: ProjectMeta) {
+    if (isCreatingNewChat.value) return;
+
+    isCreatingNewChat.value = true;
+    try {
+      clearAllSessionState();
+      activeProjectId.value = project.id;
+      activeWorkspacePath.value = project.path;
     } finally {
       isCreatingNewChat.value = false;
     }
@@ -180,7 +214,8 @@ export function createConversationOperations(deps: ConversationOpsDeps) {
     try {
       await deleteConversation(id);
       clearSubagents(id);
-      await refreshConversations();
+      layoutStore.pruneConversationFromHistory(id);
+      await Promise.all([refreshConversations(), projectsStore.loadProjects()]);
 
       if (isCurrentActive) {
         const remaining = conversations.value.filter((item) => item.id !== id);
@@ -231,7 +266,62 @@ export function createConversationOperations(deps: ConversationOpsDeps) {
       }
       sessionStore.clearActiveTurnRuntime();
     }
-    await refreshConversations();
+    await Promise.all([refreshConversations(), projectsStore.loadProjects()]);
+  }
+
+  async function handleDeleteProject(projectId: string, deleteConversations: boolean): Promise<boolean> {
+    const targetId = projectId.trim();
+    if (!targetId) return false;
+
+    const affected = conversations.value.filter((c) => c.projectId === targetId);
+    if (deleteConversations) {
+      const busy = affected.find((c) => sessionStore.isConversationGenerating(c.id));
+      if (busy) {
+        emitToast({
+          variant: "info",
+          source: "delete-project",
+          message: "该项目下有会话正在回复中，请先停止后再删除。",
+        });
+        return false;
+      }
+    }
+
+    const activeWasAffected = affected.some((c) => c.id === activeConversationId.value);
+    if (deleteConversations) {
+      for (const conv of affected) {
+        sessionStore.deleteSession(conv.id);
+        void clearBrowserTabState(conv.id);
+        clearSubagents(conv.id);
+        layoutStore.pruneConversationFromHistory(conv.id);
+      }
+      if (activeWasAffected) {
+        clearAllSessionState();
+      }
+    } else if (activeProjectId.value === targetId) {
+      activeProjectId.value = "";
+    }
+
+    try {
+      await projectsStore.removeProject(targetId, deleteConversations);
+      await Promise.all([refreshConversations(), projectsStore.loadProjects()]);
+
+      if (deleteConversations && activeWasAffected) {
+        if (conversations.value.length > 0) {
+          await loadConversation(conversations.value[0].id);
+        } else {
+          clearAllSessionState();
+        }
+      }
+      return true;
+    } catch (err) {
+      console.error("Failed to delete project:", err);
+      emitToast({
+        variant: "error",
+        source: "delete-project",
+        message: "删除项目失败，请重试。",
+      });
+      return false;
+    }
   }
 
   return {
@@ -242,8 +332,10 @@ export function createConversationOperations(deps: ConversationOpsDeps) {
     loadConversation,
     persistMessage,
     handleNewChat,
+    handleNewChatInProject,
     handleSelectConversation,
     handleDeleteConversation,
+    handleDeleteProject,
     handlePinConversation,
     handleHistoryCleared,
   };

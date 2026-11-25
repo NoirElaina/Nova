@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod model_fetch;
 pub mod permission_rules;
 pub mod plan;
+pub mod projects;
 pub mod session_files;
 pub mod settings;
 pub mod settings_secrets;

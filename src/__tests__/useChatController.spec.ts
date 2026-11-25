@@ -217,4 +217,69 @@ describe("useChatController", () => {
     await controller.handleCompactConversation();
     expect(sessionStore.getSession("conv-compact").contextTokens).toBe(3400);
   });
+
+  it("stages project context for handleNewChatInProject and clears it on handleDeleteProject", async () => {
+    let projectsList: import("@/lib/chat-types").ProjectMeta[] = [
+      {
+        id: "proj-1",
+        name: "Nova",
+        kind: "local",
+        path: "/code/Nova",
+        sshHostId: null,
+        pinnedAt: null,
+        createdAt: 100,
+        updatedAt: 200,
+      },
+    ];
+    let conversationsList: import("@/lib/chat-types").ConversationMeta[] = [
+      {
+        id: "conv-p1",
+        title: "Inside Nova",
+        updatedAt: 200,
+        pinnedAt: null,
+        workspacePath: "/code/Nova",
+        projectId: "proj-1",
+        activeAgentId: null,
+      },
+    ];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "list_projects":
+          return projectsList;
+        case "list_conversations":
+          return conversationsList;
+        case "delete_project":
+          projectsList = [];
+          if (args?.deleteConversations) {
+            conversationsList = [];
+          } else {
+            conversationsList = conversationsList.map((c) => ({ ...c, projectId: null }));
+          }
+          return null;
+        case "list_session_files":
+        case "load_history":
+        case "load_conversation_tool_logs":
+          return [];
+        case "get_conversation_usage":
+          return null;
+        default:
+          return null;
+      }
+    });
+
+    const controller = mountController();
+    await controller.handleNewChatInProject(projectsList[0] as any);
+    expect(controller.activeProjectId.value).toBe("proj-1");
+    expect(controller.activeWorkspacePath.value).toBe("/code/Nova");
+    expect(controller.activeConversationId.value).toBe("");
+
+    await controller.handleSelectConversation("conv-p1");
+    expect(controller.activeConversationId.value).toBe("conv-p1");
+
+    const deleted = await controller.handleDeleteProject("proj-1", false);
+    expect(deleted).toBe(true);
+    expect(controller.activeProjectId.value).toBe("");
+    expect(controller.conversations.value[0].projectId).toBeNull();
+  });
 });

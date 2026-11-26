@@ -38,8 +38,9 @@ export const allSlashCommands = (): SlashCommandEntry[] => SLASH_COMMANDS;
 
 // 静态二级选项
 export const MEMORY_OPTIONS: SlashParamOption[] = [
-  { label: '查看', value: 'view', description: '展示全局记忆条目' },
-  { label: '清空', value: 'clear', description: '清除所有全局记忆' },
+  { label: '查看', value: 'view', description: '展示全局记忆摘要与便签' },
+  { label: '整理', value: 'consolidate', description: '立即触发阶段一/阶段二记忆整理' },
+  { label: '清空', value: 'clear', description: '清除所有全局记忆与提取状态' },
 ];
 
 export const REVIEW_OPTIONS: SlashParamOption[] = [

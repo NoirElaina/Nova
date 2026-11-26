@@ -12,27 +12,6 @@ const SYSTEM_PROMPT_FILE_NAME: &str = "system_prompt.md";
 // 编译期内联默认系统提示词，确保打包为独立二进制分发后即使开发机路径不存在也不会崩溃
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../../prompt/system_prompt.md");
 
-const GLOBAL_MEMORY_SECTION: &str = r#"
-
-## Memory
-- You SHOULD call the `memory` tool to persist stable cross-session facts when:
-  1. The user expresses a preference or correction (e.g. "太长了"、"不要兜底"、"用中文"、"我说的是...")
-  2. The user reveals durable facts about themselves or their project
-  3. The user establishes a workflow rule or convention
-  4. You NOTICE implicit signals worth remembering — not only explicit statements:
-     the language/style the user consistently writes in, their tech stack and tooling
-     (visible from the code and workflows they discuss), recurring habits, skill level,
-     or anything they would not want to re-explain in a future session
-- Priority: user preferences and corrections > user profile traits > project facts > procedural details
-- Write DECLARATIVE facts, not imperatives:
-  ✓ "User prefers concise responses"
-  ✗ "Always respond concisely"
-- Do NOT store: secrets, credentials, private tokens, one-off tasks, environment errors, transient failures
-- Keep entries concise, specific, and reusable
-- Use `action="replace"` or `action="remove"` to consolidate or prune stale entries;
-  when the user corrects an existing preference, REPLACE the old entry instead of adding a conflicting one
-"#;
-
 #[allow(dead_code)]
 fn read_non_empty_file(path: &Path) -> Option<String> {
     // 经全局文件内容缓存读取（指纹失效）：主提示词文件较大，
@@ -122,6 +101,14 @@ pub fn load_system_prompt(
         return Ok(crate::agent::orchestration::branch::system_prompt());
     }
 
+    // 记忆后台 Phase 2 整合会话：直接使用专属 consolidation 提示词，绝不混入用户工程规范。
+    if crate::agent::capabilities::memory_dir::is_consolidation_conversation(conversation_id) {
+        return crate::agent::capabilities::memory_dir::active_consolidation_system_prompt(
+            conversation_id,
+        )
+        .ok_or_else(|| "Missing system prompt for memory consolidation session".to_string());
+    }
+
     // 子代理会话：使用专属精简提示词，完全跳过主工程协议、
     // bundle/skills/memory 段（对应工具对子代理不可见，写了就是误导）。
     // 工作区按父会话解析（子 ID 不在会话表里）。
@@ -186,22 +173,18 @@ pub fn load_system_prompt(
     // 渐进式披露目录：告知模型哪些工具需先通过 LoadTool 加载。
     let prompt = append_on_demand_tools_section(prompt, core, conversation_id);
 
-    // Memory 使用说明只有 memory 工具对当前智能体可见时才注入
-    //（bundle 自定义工具清单排除了 memory 时，写它就是误导）。
+    // 全局记忆检索引导：只有记忆工具对当前智能体可见时才注入 `memory_summary.md` 与按需检索指引。
     let memory_tool_visible = match &bundle {
-        Some(b) => b.is_tool_enabled("memory"),
+        Some(b) => b.is_tool_enabled("memory_read"),
         None => true,
     };
     let prompt_with_memory = if memory_tool_visible {
-        format!("{}{}", prompt, GLOBAL_MEMORY_SECTION)
+        match crate::agent::capabilities::memory_dir::snapshot_for_prompt(core) {
+            Some(memory_block) => format!("{}\n\n{}\n", prompt, memory_block),
+            None => prompt,
+        }
     } else {
         prompt
-    };
-
-    // 注入全局记忆 snapshot：随记忆增删改实时重建，删除记忆后立即不再注入。
-    let prompt_with_memory = match crate::agent::capabilities::memory_dir::snapshot(core) {
-        Some(snapshot_block) => format!("{}\n\n{}\n", prompt_with_memory, snapshot_block),
-        None => prompt_with_memory,
     };
 
     // 注入可用 skill 元数据，AI 无需先 list 即可直接 run。

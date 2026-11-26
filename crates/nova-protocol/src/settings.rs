@@ -48,6 +48,22 @@ fn default_progressive_tool_disclosure() -> bool {
     true
 }
 
+fn default_memory_enabled() -> bool {
+    true
+}
+
+fn default_memory_version() -> String {
+    "v2".to_string()
+}
+
+/// 归一化记忆流水线版本（仅支持 `"v1"` / `"v2"`，默认 `"v2"`）。
+pub fn normalize_memory_version(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "v1" => "v1".to_string(),
+        _ => default_memory_version(),
+    }
+}
+
 pub fn normalize_provider_key(provider: &str) -> String {
     let key = provider.trim().to_ascii_lowercase();
     if key.is_empty() {
@@ -139,6 +155,12 @@ pub struct AppSettings {
     pub progressive_tool_disclosure: bool,
     #[serde(default)]
     pub terminal_shell: Option<String>,
+    #[serde(default = "default_memory_enabled")]
+    pub memory_enabled: bool,
+    #[serde(default = "default_memory_version")]
+    pub memory_version: String,
+    #[serde(default)]
+    pub memory_model: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -157,6 +179,9 @@ impl Default for AppSettings {
             sandbox_policy: default_sandbox_policy(),
             progressive_tool_disclosure: default_progressive_tool_disclosure(),
             terminal_shell: None,
+            memory_enabled: default_memory_enabled(),
+            memory_version: default_memory_version(),
+            memory_model: None,
         }
     }
 }
@@ -226,6 +251,13 @@ impl AppSettings {
             self.approval_policy = default_approval_policy();
         }
         self.sandbox_policy = normalize_sandbox_policy(&self.sandbox_policy);
+        self.memory_version = normalize_memory_version(&self.memory_version);
+        self.memory_model = self
+            .memory_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
     }
 
     fn sync_provider_order(&mut self) {

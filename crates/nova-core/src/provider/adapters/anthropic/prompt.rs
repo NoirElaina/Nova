@@ -373,22 +373,25 @@ pub(crate) fn build_request(
     let settings =
         crate::services::settings::load_settings(core).map_err(ProviderTurnError::new)?;
     let profile = settings.active_provider_profile();
+    let effective_model =
+        crate::provider::client::effective_model_for_conversation(&settings, conversation_id);
     let nova_tools = tools::get_available_tools_for_agent(core, conversation_id);
     let tool_count = nova_tools.len();
-    // 子代理会话钳制输出上限：报告撑死几千 token，模型库的大值
+    // 子代理与记忆整理会话钳制输出上限：报告/摘要撑死几千 token，模型库的大值
     //（如 DeepSeek 384K）会白白预占窗口，消息稍大就 400。
     let max_tokens = if crate::agent::orchestration::subagent::is_subagent_conversation(conversation_id)
+        || crate::agent::capabilities::memory_dir::is_consolidation_conversation(conversation_id)
     {
-        model_context::get_max_output_tokens(&profile.model).min(16_384)
+        model_context::get_max_output_tokens(&effective_model).min(16_384)
     } else {
-        model_context::get_max_output_tokens(&profile.model)
+        model_context::get_max_output_tokens(&effective_model)
     };
 
     let mut messages = nova_messages_to_anthropic_messages(messages)?;
     mark_last_message_cacheable(&mut messages);
 
     let request = AnthropicRequest {
-        model: profile.model.clone(),
+        model: effective_model,
         max_tokens,
         system: Some(vec![AnthropicSystemBlock {
             block_type: "text",

@@ -59,7 +59,7 @@ export type AgentSourceKind = "manual" | "market" | "import";
  */
 export type AgentTurnSubmitOutcome = { outcome: TurnSubmitOutcomeKind, turnId: string, queueLength: number, };
 
-export type AppSettings = { provider: string, customModels: { [key in string]: Array<string> }, providerProfiles: { [key in string]: ProviderProfile }, providerOrder: Array<string>, modelContextWindows: { [key in string]: number }, disabledSkills: Array<string>, uiLanguage: string, uiTheme: string, enableAppLog: boolean, approvalPolicy: string, sandboxPolicy: string, progressiveToolDisclosure: boolean, terminalShell: string | null, };
+export type AppSettings = { provider: string, customModels: { [key in string]: Array<string> }, providerProfiles: { [key in string]: ProviderProfile }, providerOrder: Array<string>, modelContextWindows: { [key in string]: number }, disabledSkills: Array<string>, uiLanguage: string, uiTheme: string, enableAppLog: boolean, approvalPolicy: string, sandboxPolicy: string, progressiveToolDisclosure: boolean, terminalShell: string | null, memoryEnabled: boolean, memoryVersion: string, memoryModel: string | null, };
 
 /**
  * 审批策略：与操作风险正交的全局开关。
@@ -178,6 +178,16 @@ capabilities?: McpNegotiatedCapabilities | null,
  * 远端服务 OAuth 状态（`none` / `unauthenticated` / `authenticated` / `error`）。
  */
 authStatus?: string | null, };
+
+export type MemoryConsolidationOutcome = { triggered: boolean, skippedReason: string | null, stage1Processed: number, phase2Ran: boolean, error: string | null, };
+
+export type MemoryNoteSummary = { relativePath: string, title: string, updatedAt: number, sizeBytes: number, preview: string, };
+
+export type MemoryOverview = { enabled: boolean, version: string, memoryRoot: string, memorySummary: string | null, memoryDoc: string | null, rawMemoriesDoc: string | null, summaryBytes: number, adHocNotes: Array<MemoryNoteSummary>, rolloutSummaries: Array<MemoryRolloutSummaryItem>, skills: Array<string>, stats: MemoryPipelineStats, };
+
+export type MemoryPipelineStats = { stage1CompletedCount: number, stage1PendingCount: number, stage1RunningCount: number, stage1ErrorCount: number, phase2Running: boolean, lastConsolidationAt: number | null, lastConsolidationError: string | null, lastCompletedWatermark: number | null, cooldownRemainingSecs: number, };
+
+export type MemoryRolloutSummaryItem = { conversationId: string, relativePath: string | null, rolloutSlug: string | null, sourceUpdatedAt: number, generatedAt: number, selectedForPhase2: boolean, usageCount: number, lastUsage: number | null, summaryPreview: string, };
 
 export type Message = { role: Role, content: Content, };
 

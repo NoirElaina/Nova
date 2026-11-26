@@ -238,7 +238,8 @@ pub(crate) fn build_request(
 ) -> Result<BuiltOpenAiRequest, ProviderTurnError> {
     let settings =
         crate::services::settings::load_settings(core).map_err(ProviderTurnError::new)?;
-    let profile = settings.active_provider_profile();
+    let effective_model =
+        crate::provider::client::effective_model_for_conversation(&settings, conversation_id);
     let builtin_tools = tools::get_available_tools_for_agent(core, conversation_id);
     let tool_count = builtin_tools.len();
 
@@ -273,7 +274,7 @@ pub(crate) fn build_request(
     };
 
     let request = OpenAiRequest {
-        model: profile.model.clone(),
+        model: effective_model,
         messages: oai_messages,
         tools,
         stream_options: Some(OpenAiStreamOptions {

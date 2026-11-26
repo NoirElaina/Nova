@@ -263,6 +263,16 @@ pub fn queue_length(conversation_id: Option<&str>) -> u32 {
         .unwrap_or(0)
 }
 
+/// 返回当前正在执行回合的会话 ID 列表（供后台记忆提取避让活跃对话）。
+pub fn active_conversation_ids() -> std::collections::HashSet<String> {
+    let state = runtime_state().lock_unpoisoned();
+    state
+        .iter()
+        .filter(|(_, runtime)| runtime.active_turn_id.is_some())
+        .map(|(conv_id, _)| conv_id.clone())
+        .collect()
+}
+
 pub fn begin_turn(conversation_id: Option<&str>) -> bool {
     let key = scope_key(conversation_id);
     let mut state = runtime_state().lock_unpoisoned();

@@ -247,15 +247,18 @@ pub(crate) fn build_request(
 ) -> Result<BuiltResponsesRequest, ProviderTurnError> {
     let settings =
         crate::services::settings::load_settings(core).map_err(ProviderTurnError::new)?;
-    let profile = settings.active_provider_profile();
+    let effective_model =
+        crate::provider::client::effective_model_for_conversation(&settings, conversation_id);
     let builtin_tools = tools::get_available_tools_for_agent(core, conversation_id);
     let tool_count = builtin_tools.len();
-    // 子代理会话钳制输出上限（理由同 anthropic 适配器）。
+    // 子代理与记忆整理会话钳制输出上限（理由同 anthropic 适配器）。
     let max_output_tokens =
-        if crate::agent::orchestration::subagent::is_subagent_conversation(conversation_id) {
-            model_context::get_max_output_tokens(&profile.model).min(16_384)
+        if crate::agent::orchestration::subagent::is_subagent_conversation(conversation_id)
+            || crate::agent::capabilities::memory_dir::is_consolidation_conversation(conversation_id)
+        {
+            model_context::get_max_output_tokens(&effective_model).min(16_384)
         } else {
-            model_context::get_max_output_tokens(&profile.model)
+            model_context::get_max_output_tokens(&effective_model)
         };
 
     let tools = if builtin_tools.is_empty() {
@@ -275,7 +278,7 @@ pub(crate) fn build_request(
     };
 
     let request = ResponsesRequest {
-        model: profile.model.clone(),
+        model: effective_model,
         input: messages_to_input(messages)?,
         instructions: Some(load_system_prompt(core, agent_mode, conversation_id)?),
         tool_choice: tools.as_ref().map(|_| ResponsesToolChoice::Auto),

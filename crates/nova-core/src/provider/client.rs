@@ -11,6 +11,32 @@ use crate::provider::{ProviderPromptEstimate, ProviderTurnError, ProviderTurnRes
 use crate::provider::types::{AgentMode, Message};
 use crate::agent::utils::error_event::emit_backend_error;
 
+pub struct CompletionWithUsage {
+    pub text: String,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub model: String,
+    pub provider: String,
+}
+
+/// 根据会话类型解析应使用的模型名称：记忆整理隔离开销可使用设置的 `memory_model`。
+pub fn effective_model_for_conversation(
+    settings: &nova_protocol::settings::AppSettings,
+    conversation_id: Option<&str>,
+) -> String {
+    if crate::agent::capabilities::memory_dir::is_consolidation_conversation(conversation_id) {
+        if let Some(m) = settings
+            .memory_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            return m.to_string();
+        }
+    }
+    settings.active_provider_profile().model
+}
+
 pub struct LlmClient {
     adapter: Box<dyn ApiAdapter>,
     base_url: String,
@@ -303,17 +329,36 @@ impl LlmClient {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, String> {
+        self.complete_text_with_options(core, system_prompt, user_prompt, None, 1500)
+            .await
+            .map(|r| r.text)
+    }
+
+    /// 扩展单次无工具文本补全：支持覆盖后台模型名与输出 token 上限，并回传 token 用量供流水线记账。
+    pub async fn complete_text_with_options(
+        &mut self,
+        core: &Core,
+        system_prompt: &str,
+        user_prompt: &str,
+        model_override: Option<&str>,
+        max_tokens: u32,
+    ) -> Result<CompletionWithUsage, String> {
         let settings = crate::services::settings::load_settings(core)
             .map_err(|e| format!("加载配置失败: {}", e))?;
         let profile = settings.active_provider_profile();
         let provider_name = self.adapter.provider_name();
+        let active_model = model_override
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.model.clone());
 
         let url = resolve_provider_url(&self.base_url, provider_name)
             .map_err(|e| e.message)?;
 
         let mut req_builder = self.http_client.post(&url).header("content-type", "application/json");
 
-        let response = match provider_name {
+        let (response, input_tokens, output_tokens) = match provider_name {
             "anthropic" => {
                 if !profile.api_key.is_empty() {
                     req_builder = req_builder
@@ -321,8 +366,8 @@ impl LlmClient {
                         .header("anthropic-version", "2023-06-01");
                 }
                 let body = serde_json::json!({
-                    "model": self.model,
-                    "max_tokens": 1500,
+                    "model": active_model,
+                    "max_tokens": max_tokens,
                     "system": system_prompt,
                     "messages": [
                         { "role": "user", "content": user_prompt }
@@ -337,24 +382,33 @@ impl LlmClient {
                 }
                 let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
                 let content_arr = val.get("content").and_then(|c| c.as_array());
-                content_arr
+                let text = content_arr
                     .map(|arr| {
                         arr.iter()
                             .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
                             .collect::<Vec<_>>()
                             .join("\n")
                     })
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                let in_tok = val
+                    .pointer("/usage/input_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let out_tok = val
+                    .pointer("/usage/output_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                (text, in_tok, out_tok)
             }
             "responses" => {
                 if !profile.api_key.is_empty() {
                     req_builder = req_builder.header("Authorization", format!("Bearer {}", profile.api_key));
                 }
                 let body = serde_json::json!({
-                    "model": self.model,
+                    "model": active_model,
                     "instructions": system_prompt,
                     "input": user_prompt,
-                    "max_output_tokens": 1500,
+                    "max_output_tokens": max_tokens,
                     "stream": false
                 });
                 let resp = req_builder.json(&body).send().await.map_err(|e| e.to_string())?;
@@ -364,18 +418,24 @@ impl LlmClient {
                     return Err(format!("API Error [{}] {} => {}", status, url, err));
                 }
                 let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-                val.get("output_text")
-                    .and_then(|t| t.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_default()
+                let text = extract_responses_text(&val);
+                let in_tok = val
+                    .pointer("/usage/input_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let out_tok = val
+                    .pointer("/usage/output_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                (text, in_tok, out_tok)
             }
             _ => {
                 if !profile.api_key.is_empty() {
                     req_builder = req_builder.header("Authorization", format!("Bearer {}", profile.api_key));
                 }
                 let body = serde_json::json!({
-                    "model": self.model,
-                    "max_tokens": 1500,
+                    "model": active_model,
+                    "max_tokens": max_tokens,
                     "messages": [
                         { "role": "system", "content": system_prompt },
                         { "role": "user", "content": user_prompt }
@@ -389,14 +449,24 @@ impl LlmClient {
                     return Err(format!("API Error [{}] {} => {}", status, url, err));
                 }
                 let val: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-                val.get("choices")
+                let text = val
+                    .get("choices")
                     .and_then(|c| c.as_array())
                     .and_then(|arr| arr.first())
                     .and_then(|choice| choice.get("message"))
                     .and_then(|msg| msg.get("content"))
                     .and_then(|cnt| cnt.as_str())
                     .map(str::to_string)
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                let in_tok = val
+                    .pointer("/usage/prompt_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let out_tok = val
+                    .pointer("/usage/completion_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                (text, in_tok, out_tok)
             }
         };
 
@@ -404,8 +474,37 @@ impl LlmClient {
         if trimmed.is_empty() {
             return Err("模型未返回有效文本内容".to_string());
         }
-        Ok(trimmed.to_string())
+        Ok(CompletionWithUsage {
+            text: trimmed.to_string(),
+            input_tokens,
+            output_tokens,
+            model: active_model,
+            provider: settings.active_provider_key(),
+        })
     }
+}
+
+fn extract_responses_text(val: &serde_json::Value) -> String {
+    if let Some(direct) = val.get("output_text").and_then(|t| t.as_str()) {
+        if !direct.trim().is_empty() {
+            return direct.to_string();
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(items) = val.get("output").and_then(|o| o.as_array()) {
+        for item in items {
+            if let Some(contents) = item.get("content").and_then(|c| c.as_array()) {
+                for block in contents {
+                    if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                        if !text.is_empty() {
+                            parts.push(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    parts.join("\n")
 }
 
 /// 基于 RFC 3986 标准规范化 Provider API Endpoint，解决网关二级路径与 Query 参数被粗暴截断/重叠的 Bug。

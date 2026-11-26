@@ -17,7 +17,7 @@ const emit = defineEmits<{
     class="absolute bottom-full left-0 mb-2 w-full rounded-lg border border-border bg-popover shadow-lg z-50 overflow-hidden flex flex-col max-h-[320px]"
   >
     <div class="flex items-center justify-between px-3 py-2 border-b border-border text-xs font-medium text-muted-foreground">
-      <span>全局记忆条目</span>
+      <span>全局记忆摘要与便签（支持 /memory consolidate · /memory clear）</span>
       <button
         type="button"
         class="text-xs hover:text-foreground transition-colors"

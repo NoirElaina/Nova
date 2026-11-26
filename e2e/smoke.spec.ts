@@ -268,6 +268,30 @@ test.describe("Nova Desktop UI smoke (Mock Tauri IPC)", () => {
             case "get_git_repo_status":
             case "get_workspace_git_status":
               return { isGitRepo: false, rootPath: null, branch: null };
+            case "get_memory_overview":
+              return {
+                enabled: true,
+                version: "v2",
+                memoryRoot: "D:/Smoke/.nova/memory",
+                memorySummary: null,
+                memoryDoc: null,
+                rawMemoriesDoc: null,
+                summaryBytes: 0,
+                adHocNotes: [],
+                rolloutSummaries: [],
+                skills: [],
+                stats: {
+                  stage1CompletedCount: 0,
+                  stage1PendingCount: 0,
+                  stage1RunningCount: 0,
+                  stage1ErrorCount: 0,
+                  phase2Running: false,
+                  lastConsolidationAt: null,
+                  lastConsolidationError: null,
+                  lastCompletedWatermark: null,
+                  cooldownRemainingSecs: 0,
+                },
+              };
             case "get_conversation_agent":
             case "get_conversation_plan":
             case "load_browser_tab_state":

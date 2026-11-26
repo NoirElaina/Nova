@@ -192,15 +192,19 @@ impl ToolOrchestrator {
             )
             .await;
 
-            ctx.core.emit_agent(AgentDomainEvent::ToolCallCompleted {
-                turn_id: turn_id.to_string(),
-                call_id: executed.id.clone(),
-                tool_name: executed.name.clone(),
-                is_error: executed.is_error,
-                output: executed.output.clone(),
-                duration_ms,
-                trace_id,
-            });
+            if !crate::agent::capabilities::memory_dir::is_consolidation_conversation(Some(
+                conv_id,
+            )) {
+                ctx.core.emit_agent(AgentDomainEvent::ToolCallCompleted {
+                    turn_id: turn_id.to_string(),
+                    call_id: executed.id.clone(),
+                    tool_name: executed.name.clone(),
+                    is_error: executed.is_error,
+                    output: executed.output.clone(),
+                    duration_ms,
+                    trace_id,
+                });
+            }
         }
 
         executed

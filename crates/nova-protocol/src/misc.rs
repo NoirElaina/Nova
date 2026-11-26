@@ -70,8 +70,13 @@ fn default_true() -> bool {
 
 /// 流程控制工具：任何 bundle 下恒可见，不可被勾选移除。
 pub const ALWAYS_ON_TOOLS: &[&str] = &["ask_user_question", "WritePlan"];
-/// 仅默认 Nova 可用的工具：专用智能体不允许写全局记忆，防止领域会话污染跨会话记忆。
-pub const DEFAULT_ONLY_TOOLS: &[&str] = &["memory"];
+/// 仅默认 Nova 可用的工具：专用智能体不允许直接读写全局记忆，防止领域会话污染跨会话记忆。
+pub const DEFAULT_ONLY_TOOLS: &[&str] = &[
+    "memory_list",
+    "memory_read",
+    "memory_search",
+    "memory_add_ad_hoc_note",
+];
 
 /// 归一化名字用于清单匹配（工具/技能/server 名大小写不敏感）。
 fn normalize_name(name: &str) -> String {
@@ -542,4 +547,83 @@ pub struct SandboxStatus {
     pub network_restricted: bool,
     /// 状态栏与设置页可读说明。
     pub summary: String,
+}
+
+// ── 跨会话记忆提取与整理 DTO ──
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "protocol.ts")]
+pub struct MemoryNoteSummary {
+    pub relative_path: String,
+    pub title: String,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+    pub size_bytes: u32,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "protocol.ts")]
+pub struct MemoryRolloutSummaryItem {
+    pub conversation_id: String,
+    pub relative_path: Option<String>,
+    pub rollout_slug: Option<String>,
+    #[ts(type = "number")]
+    pub source_updated_at: i64,
+    #[ts(type = "number")]
+    pub generated_at: i64,
+    pub selected_for_phase2: bool,
+    #[ts(type = "number")]
+    pub usage_count: i64,
+    #[ts(type = "number | null")]
+    pub last_usage: Option<i64>,
+    pub summary_preview: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "protocol.ts")]
+pub struct MemoryPipelineStats {
+    pub stage1_completed_count: u32,
+    pub stage1_pending_count: u32,
+    pub stage1_running_count: u32,
+    pub stage1_error_count: u32,
+    pub phase2_running: bool,
+    #[ts(type = "number | null")]
+    pub last_consolidation_at: Option<i64>,
+    pub last_consolidation_error: Option<String>,
+    #[ts(type = "number | null")]
+    pub last_completed_watermark: Option<i64>,
+    #[ts(type = "number")]
+    pub cooldown_remaining_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "protocol.ts")]
+pub struct MemoryOverview {
+    pub enabled: bool,
+    pub version: String,
+    pub memory_root: String,
+    pub memory_summary: Option<String>,
+    pub memory_doc: Option<String>,
+    pub raw_memories_doc: Option<String>,
+    pub summary_bytes: u32,
+    pub ad_hoc_notes: Vec<MemoryNoteSummary>,
+    pub rollout_summaries: Vec<MemoryRolloutSummaryItem>,
+    pub skills: Vec<String>,
+    pub stats: MemoryPipelineStats,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "protocol.ts")]
+pub struct MemoryConsolidationOutcome {
+    pub triggered: bool,
+    pub skipped_reason: Option<String>,
+    pub stage1_processed: u32,
+    pub phase2_ran: bool,
+    pub error: Option<String>,
 }

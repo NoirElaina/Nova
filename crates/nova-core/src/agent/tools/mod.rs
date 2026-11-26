@@ -8,10 +8,10 @@ pub(crate) mod grep_tool;
 mod list_mcp_resources_tool;
 mod load_tool_tool;
 mod mcp_auth_tool;
+mod memory_tools;
 mod multi_edit_tool;
 mod read_mcp_resource_tool;
 mod read_tool;
-mod remember_global_memory_tool;
 mod skill_tool;
 mod spawn_agent_tool;
 mod task_tool;
@@ -46,10 +46,10 @@ pub(crate) fn builtin_tool_registrations() -> Vec<ToolRegistration> {
     tools.extend(list_mcp_resources_tool::registrations());
     tools.extend(load_tool_tool::registrations());
     tools.extend(mcp_auth_tool::registrations());
+    tools.extend(memory_tools::registrations());
     tools.extend(multi_edit_tool::registrations());
     tools.extend(read_mcp_resource_tool::registrations());
     tools.extend(read_tool::registrations());
-    tools.extend(remember_global_memory_tool::registrations());
     tools.extend(skill_tool::registrations());
     tools.extend(spawn_agent_tool::registrations());
     tools.extend(task_tool::registrations());
@@ -636,7 +636,26 @@ pub fn get_available_tools_for_agent(core: &Core, conversation_id: Option<&str>)
             .collect();
     }
 
-    let builtin = get_available_tools();
+    // Phase 2 记忆整合会话：仅暴露工作区文件读写工具（配合执行期 memory_root 路径围栏，禁止联网/Shell/MCP）。
+    if crate::agent::capabilities::memory_dir::is_consolidation_conversation(conversation_id) {
+        return get_available_tools()
+            .into_iter()
+            .filter(|tool| {
+                crate::agent::capabilities::memory_dir::CONSOLIDATE_ALLOWED_TOOLS
+                    .contains(&tool.name.as_str())
+            })
+            .collect();
+    }
+
+    let memory_enabled = crate::services::settings::load_settings(core)
+        .map(|s| s.memory_enabled)
+        .unwrap_or(true);
+    let builtin: Vec<Tool> = get_available_tools()
+        .into_iter()
+        .filter(|tool| {
+            memory_enabled || !nova_protocol::misc::DEFAULT_ONLY_TOOLS.contains(&tool.name.as_str())
+        })
+        .collect();
 
     // 智能体套件过滤：内置工具口径。
     let bundle_filtered: Vec<Tool> = match crate::agent::capabilities::agent_bundles::active_bundle(core, conversation_id) {
@@ -707,6 +726,21 @@ pub(crate) async fn execute_tool_with_app(
             "Tool '{}' is not available to subagents (read-only whitelist enforced)",
             name
         )));
+    }
+
+    // 记忆整合隔离上下文：硬围栏约束在 `<app_data>/memory/` 内安全读写，跳过交互审批。
+    if crate::agent::capabilities::memory_dir::is_consolidation_conversation(conversation_id) {
+        if let Err(reason) = crate::agent::capabilities::memory_dir::enforce_consolidation_path_jail(
+            core, name, &input,
+        ) {
+            return Err(ToolFailure::permission_denied(reason));
+        }
+        if let Some(entry) = find_registered_tool(name) {
+            return entry
+                .execute(core.clone(), conversation_id.map(str::to_string), input)
+                .await;
+        }
+        return Err(ToolFailure::unknown_tool(format!("Unknown tool: {}", name)));
     }
 
     match crate::agent::permissions::enforce_tool_permission(

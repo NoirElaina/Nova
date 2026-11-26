@@ -652,7 +652,7 @@ mod tests {
             .fetch_one(&migrated_pool)
             .await
             .expect("user_version");
-        assert_eq!(version, 3);
+        assert_eq!(version, crate::agent::session::history::LATEST_SCHEMA_VERSION);
         close_history_pool(&core).await;
     }
 

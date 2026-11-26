@@ -238,8 +238,33 @@ export function useSlashCommands(options: UseSlashCommandsOptions) {
         }
         return true;
       }
+      if (rest === 'consolidate') {
+        try {
+          const outcome = await invoke<{
+            triggered: boolean;
+            skippedReason: string | null;
+            stage1Processed: number;
+            phase2Ran: boolean;
+            error: string | null;
+          }>('trigger_memory_consolidation', { force: true });
+          if (outcome.error) {
+            emitErrorToast('整理记忆', outcome.error);
+          } else {
+            const p2Text = outcome.phase2Ran
+              ? '已完成全局整理'
+              : `全局整理跳过(${outcome.skippedReason ?? '无新增内容'})`;
+            emitToast({
+              message: `记忆整理完成：新提取 ${outcome.stage1Processed} 条会话，${p2Text}`,
+            });
+            memoryEntries.value = await invoke<string[]>('list_memory_entries');
+          }
+        } catch (error) {
+          emitErrorToast('整理记忆', error);
+        }
+        return true;
+      }
       memoryViewOpen.value = true;
-      if (memoryEntries.value.length === 0 && !memoryLoading.value) {
+      if (!memoryLoading.value) {
         memoryLoading.value = true;
         try {
           memoryEntries.value = await invoke<string[]>('list_memory_entries');

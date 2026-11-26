@@ -211,6 +211,53 @@ pub async fn clear_memory_entries(core: &crate::core::Core) -> Result<(), String
     )
 }
 
+pub async fn get_memory_overview(
+    core: &crate::core::Core,
+) -> Result<nova_protocol::misc::MemoryOverview, String> {
+    report_backend_result(
+        core,
+        "command.history.get_memory_overview",
+        crate::agent::capabilities::memory_dir::get_memory_overview(core).await,
+        None,
+    )
+}
+
+pub async fn trigger_memory_consolidation(
+    core: &crate::core::Core,
+    force: bool,
+) -> Result<nova_protocol::misc::MemoryConsolidationOutcome, String> {
+    report_backend_result(
+        core,
+        "command.history.trigger_memory_consolidation",
+        crate::agent::capabilities::memory_dir::trigger_memory_consolidation(core, force).await,
+        None,
+    )
+}
+
+pub async fn read_memory_file(
+    core: &crate::core::Core,
+    relative_path: String,
+) -> Result<String, String> {
+    report_backend_result(
+        core,
+        "command.history.read_memory_file",
+        crate::agent::capabilities::memory_dir::read_memory_file(core, &relative_path).await,
+        None,
+    )
+}
+
+pub async fn delete_memory_note(
+    core: &crate::core::Core,
+    relative_path: String,
+) -> Result<(), String> {
+    report_backend_result(
+        core,
+        "command.history.delete_memory_note",
+        crate::agent::capabilities::memory_dir::delete_ad_hoc_note(core, &relative_path).await,
+        None,
+    )
+}
+
 
 pub async fn manual_compact_conversation(
     core: &crate::core::Core,

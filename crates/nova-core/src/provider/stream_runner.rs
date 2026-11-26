@@ -229,6 +229,9 @@ pub async fn run_streaming<P: StreamParser>(
 
     // assistant 输出块构建器：统一维护 Text / ToolUse / Thinking 的流式顺序。
     let mut assistant_output = AssistantOutputBuilder::default();
+    // 记忆引用流式过滤器：对主会话静默吞掉 `<nova-mem-citation>...</nova-mem-citation>`，避免裸标签流入气泡。
+    let mut citation_filter =
+        crate::agent::capabilities::memory_dir::citations::CitationStreamFilter::new();
     let mut accumulated_tool_calls: Vec<tools::ToolCallRequest> = Vec::new();
     // 是否已经向前端发过 stop 事件。
     let mut emitted_stop = false;
@@ -397,6 +400,7 @@ pub async fn run_streaming<P: StreamParser>(
                     conversation_id,
                     provider,
                     &mut assistant_output,
+                    &mut citation_filter,
                     &mut accumulated_tool_calls,
                     &mut emitted_stop,
                     &mut last_stop_reason,
@@ -428,6 +432,7 @@ pub async fn run_streaming<P: StreamParser>(
             conversation_id,
             provider,
             &mut assistant_output,
+            &mut citation_filter,
             &mut accumulated_tool_calls,
             &mut emitted_stop,
             &mut last_stop_reason,
@@ -469,6 +474,20 @@ pub async fn run_streaming<P: StreamParser>(
                 &mut assistant_output,
             ),
         ));
+    }
+
+    // 流结束后 flush citation 缓冲中非引用残余文本。
+    let citation_tail = citation_filter.finish();
+    if !citation_tail.is_empty()
+        && !crate::agent::orchestration::branch::is_branch_conversation(conversation_id)
+        && !crate::agent::orchestration::subagent::is_subagent_conversation(conversation_id)
+        && !crate::agent::capabilities::memory_dir::is_consolidation_conversation(conversation_id)
+    {
+        core.emit_agent(crate::agent::events::AgentDomainEvent::TextDelta {
+            turn_id: conversation_id.unwrap_or_default().to_string(),
+            delta: citation_tail,
+            trace_id: conversation_id.and_then(|cid| core.active_trace_id(Some(cid), None)),
+        });
     }
 
     // 将剩余 pending 文本按顺序写入输出块。
@@ -640,6 +659,7 @@ async fn process_delta(
     conversation_id: Option<&str>,
     provider: &str,
     assistant_output: &mut AssistantOutputBuilder,
+    citation_filter: &mut crate::agent::capabilities::memory_dir::citations::CitationStreamFilter,
     accumulated_tool_calls: &mut Vec<tools::ToolCallRequest>,
     emitted_stop: &mut bool,
     last_stop_reason: &mut Option<String>,
@@ -648,19 +668,27 @@ async fn process_delta(
     current_cache_read_tokens: &mut Option<u32>,
     current_cache_creation_tokens: &mut Option<u32>,
 ) -> Result<(), String> {
+    let is_consolidation =
+        crate::agent::capabilities::memory_dir::is_consolidation_conversation(conversation_id);
     match delta {
         Delta::Text(text) => {
             assistant_output.append_text(&text);
+            if is_consolidation {
+                return Ok(());
+            }
             let is_branch_or_sub = crate::agent::orchestration::branch::is_branch_conversation(conversation_id)
                 || crate::agent::orchestration::subagent::is_subagent_conversation(conversation_id);
             if !is_branch_or_sub {
-                core.emit_agent(crate::agent::events::AgentDomainEvent::TextDelta {
-                        turn_id: conversation_id.unwrap_or_default().to_string(),
-                        delta: text.clone(),
-                        trace_id: conversation_id
-                            .and_then(|cid| core.active_trace_id(Some(cid), None)),
-                    },
-                );
+                let visible = citation_filter.push(&text);
+                if !visible.is_empty() {
+                    core.emit_agent(crate::agent::events::AgentDomainEvent::TextDelta {
+                            turn_id: conversation_id.unwrap_or_default().to_string(),
+                            delta: visible,
+                            trace_id: conversation_id
+                                .and_then(|cid| core.active_trace_id(Some(cid), None)),
+                        },
+                    );
+                }
             } else {
                 emit_stream_event(
                     core,
@@ -685,6 +713,9 @@ async fn process_delta(
 
         Delta::Reasoning(text) => {
             assistant_output.append_reasoning(&text);
+            if is_consolidation {
+                return Ok(());
+            }
             let is_branch_or_sub = crate::agent::orchestration::branch::is_branch_conversation(conversation_id)
                 || crate::agent::orchestration::subagent::is_subagent_conversation(conversation_id);
             if !is_branch_or_sub {

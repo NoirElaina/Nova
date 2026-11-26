@@ -1,410 +1,587 @@
-//! MemoryStore: 单文件 § 分隔的纯文本记忆库
+//! Nova 跨会话长期记忆系统（双阶段异步提取整理与分级按需检索）。
 //!
-//! 纯文本记忆库实现，基于单文件 MEMORY.md：
-//! - 启动时（首次访问）加载 + 生成 snapshot（用于 system prompt 注入）
-//! - 写入实时落盘并同步重建 snapshot，删除记忆后立即生效
-//! - threat scan (strict scope) 写入前 + 加载时双重防护
-//! - drift 检测：round-trip mismatch + 单条超限（reject + log，不写 .bak）
-//! - 进程内 Mutex 防止并发 async 任务竞争（Nova 单进程，无需 fs2）
+//! 目录结构（位于 `<app_data>/memory/`）：
+//! - `memory_summary.md`：<= 10KB / <= 2,500 token 的精简引导索引（首行固定 `v1`），注入系统提示词；
+//! - `MEMORY.md`：增量整理产出的完整跨会话主题知识手册；
+//! - `raw_memories.md`：V1 模式下维护的原始高信号任务汇辑；
+//! - `rollout_summaries/`：并发抽取并按引用热度精选的 Top-200 会话摘要；
+//! - `skills/`：V1 模式下从历史规律沉淀的可复用技能；
+//! - `extensions/ad_hoc/notes/`：用户显式请求“记住/忘掉/更正”时写入的即时便签；
+//! - `workspace_diff.md`：全局整理前生成的 Git / SHA-256 增量基线差异。
 
-use std::collections::HashSet;
-use std::fs;
-use std::path::PathBuf;
+pub mod citations;
+pub mod consolidator;
+pub mod extractor;
+pub mod pipeline_state;
+pub mod prompts;
+pub mod store;
+pub mod transcript;
+pub mod workspace;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use nova_protocol::sync::MutexExt;
 use once_cell::sync::Lazy;
+use serde_json::Value;
+
+use crate::agent::session::history::history_pool;
+use crate::agent::utils::fingerprint::FileFingerprint;
+use crate::agent::utils::paths::canonical_starts_with;
 use crate::core::Core;
+use nova_protocol::misc::{
+    MemoryConsolidationOutcome, MemoryOverview, MemoryPipelineStats, MemoryRolloutSummaryItem,
+};
+use nova_protocol::sync::MutexExt;
 
-use crate::agent::capabilities::threat_patterns;
-use crate::agent::utils::atomic_write;
+use consolidator::{run_phase2_consolidation, Phase2Outcome};
+use extractor::run_stage_one_batch;
+use pipeline_state::{
+    clear_all_memory_db_state, get_memory_db_stats, list_stage1_outputs_for_overview,
+    mark_global_consolidation_dirty, record_stage1_output_usage, PHASE2_SUCCESS_COOLDOWN_SECONDS,
+};
+use prompts::{build_read_path_instructions, MemoryPipelineVersion};
+use store::{
+    AddAdHocNoteOutput, LocalMemoriesBackend, MEMORY_DIR_NAME, MEMORY_MD_FILE,
+    MEMORY_SUMMARY_FILE, RAW_MEMORIES_FILE, ROLLOUT_SUMMARIES_DIR, WORKSPACE_DIFF_FILE,
+};
 
-const MEMORY_DIR_NAME: &str = "memory";
-const MEMORY_FILE_NAME: &str = "MEMORY.md";
-const ENTRY_DELIMITER: &str = "\n§\n";
-const MEMORY_CHAR_LIMIT: usize = 2200;
+pub use consolidator::{
+    active_consolidation_system_prompt, is_consolidation_conversation, CONSOLIDATE_ALLOWED_TOOLS,
+    CONSOLIDATION_CONV_PREFIX,
+};
 
-// 进程内全局 MemoryStore 实例。
-// Nova 单进程，首次访问时懒加载，所有 async 任务共享。
-// 写入操作通过这个 Mutex 串行化，防止并发覆盖。
-static STORE: Lazy<Mutex<Option<MemoryStore>>> = Lazy::new(|| Mutex::new(None));
+const BACKGROUND_DEBOUNCE_SECS: u64 = 30;
 
-struct MemoryStore {
-    // 实时状态：可被工具写入改变。每次 mutate 前 reload from disk。
-    entries: Vec<String>,
-    // 注入 system prompt 用的 snapshot。每次写入/删除/清空后重建，
-    // 保证被删除的记忆不会继续注入新对话。
-    snapshot: String,
+type SummaryCacheEntry = (Option<FileFingerprint>, Option<String>);
+
+static SUMMARY_CACHE: Lazy<Mutex<HashMap<PathBuf, SummaryCacheEntry>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+static BG_DEBOUNCE: Lazy<Mutex<HashMap<PathBuf, Instant>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+pub fn memory_root(core: &Core) -> PathBuf {
+    core.config().data_dir().join(MEMORY_DIR_NAME)
 }
 
-impl MemoryStore {
-    fn char_count(&self) -> usize {
-        if self.entries.is_empty() {
-            0
-        } else {
-            self.entries.join(ENTRY_DELIMITER).chars().count()
-        }
-    }
-
-    fn add(&mut self, content: &str) -> Result<(), String> {
-        let content = content.trim();
-        if content.is_empty() {
-            return Err("content is empty".to_string());
-        }
-
-        // § 是条目分隔符：写入含 § 的内容会破坏 round-trip（触发永久 drift 拒写）
-        // 或把一条记忆静默拆成两条。直接拒绝，让模型改写。
-        if content.contains('§') {
-            return Err(
-                "content contains '§' which is the internal entry delimiter; rewrite the entry without '§'"
-                    .to_string(),
-            );
-        }
-
-        if let Some(err) = threat_patterns::first_threat_message(content, "strict") {
-            return Err(err);
-        }
-
-        if self.entries.iter().any(|e| e == content) {
-            return Ok(()); // 幂等：重复添加不报错
-        }
-
-        let mut test = self.entries.clone();
-        test.push(content.to_string());
-        let new_total = test.join(ENTRY_DELIMITER).chars().count();
-        if new_total > MEMORY_CHAR_LIMIT {
-            return Err(format!(
-                "memory at {}/{} chars. Adding this entry ({} chars) would exceed the limit.",
-                self.char_count(),
-                MEMORY_CHAR_LIMIT,
-                content.chars().count()
-            ));
-        }
-
-        self.entries.push(content.to_string());
-        Ok(())
-    }
-
-    fn replace(&mut self, old_text: &str, new_content: &str) -> Result<(), String> {
-        let old_text = old_text.trim();
-        let new_content = new_content.trim();
-        if old_text.is_empty() {
-            return Err("old_text is empty".to_string());
-        }
-        if new_content.is_empty() {
-            return Err("new_content is empty".to_string());
-        }
-
-        // 同 add：§ 是内部条目分隔符，禁止写入（防 drift 自锁）。
-        if new_content.contains('§') {
-            return Err(
-                "new_content contains '§' which is the internal entry delimiter; rewrite without '§'"
-                    .to_string(),
-            );
-        }
-
-        if let Some(err) = threat_patterns::first_threat_message(new_content, "strict") {
-            return Err(err);
-        }
-
-        let matches: Vec<usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.contains(old_text))
-            .map(|(i, _)| i)
-            .collect();
-        if matches.is_empty() {
-            return Err(format!("no entry matched '{}'", old_text));
-        }
-        let unique: HashSet<&String> = matches.iter().map(|i| &self.entries[*i]).collect();
-        if unique.len() > 1 {
-            return Err(format!(
-                "multiple entries matched '{}'. Be more specific.",
-                old_text
-            ));
-        }
-
-        let idx = matches[0];
-        let mut test = self.entries.clone();
-        test[idx] = new_content.to_string();
-        let new_total = test.join(ENTRY_DELIMITER).chars().count();
-        if new_total > MEMORY_CHAR_LIMIT {
-            return Err(format!(
-                "replacement would put memory at {}/{} chars",
-                new_total, MEMORY_CHAR_LIMIT
-            ));
-        }
-
-        self.entries[idx] = new_content.to_string();
-        Ok(())
-    }
-
-    fn remove(&mut self, old_text: &str) -> Result<(), String> {
-        let old_text = old_text.trim();
-        if old_text.is_empty() {
-            return Err("old_text is empty".to_string());
-        }
-
-        let matches: Vec<usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.contains(old_text))
-            .map(|(i, _)| i)
-            .collect();
-        if matches.is_empty() {
-            return Err(format!("no entry matched '{}'", old_text));
-        }
-        let unique: HashSet<&String> = matches.iter().map(|i| &self.entries[*i]).collect();
-        if unique.len() > 1 {
-            return Err(format!(
-                "multiple entries matched '{}'. Be more specific.",
-                old_text
-            ));
-        }
-
-        self.entries.remove(matches[0]);
-        Ok(())
-    }
-
-    fn save_to_disk(&self, memory_file: &std::path::Path) -> Result<(), String> {
-        let content = self.entries.join(ENTRY_DELIMITER);
-        atomic_write::write_str(memory_file, &content)
-            .map_err(|e| format!("failed to write memory file: {}", e))
-    }
+fn invalidate_summary_cache(root: &Path) {
+    let mut guard = SUMMARY_CACHE.lock_unpoisoned();
+    guard.remove(root);
 }
 
-fn memory_dir(core: &Core) -> Result<PathBuf, String> {
-    let dir = core
-        .config()
-        .data_dir()
-        .join(MEMORY_DIR_NAME);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
-}
+fn read_cached_summary(root: &Path) -> Option<String> {
+    let summary_path = root.join(MEMORY_SUMMARY_FILE);
+    let fp = FileFingerprint::of(&summary_path);
 
-fn memory_file_path(core: &Core) -> Result<PathBuf, String> {
-    Ok(memory_dir(core)?.join(MEMORY_FILE_NAME))
-}
-
-fn read_entries_from_file(path: &std::path::Path) -> Vec<String> {
-    if !path.exists() {
-        return Vec::new();
+    {
+        let guard = SUMMARY_CACHE.lock_unpoisoned();
+        if let Some((cached_fp, cached_text)) = guard.get(root) {
+            if *cached_fp == fp {
+                return cached_text.clone();
+            }
+        }
     }
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
+
+    let fresh = if summary_path.is_file() {
+        std::fs::read_to_string(&summary_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
     };
-    if raw.trim().is_empty() {
-        return Vec::new();
-    }
-    raw.split(ENTRY_DELIMITER)
-        .map(|e| e.trim().to_string())
-        .filter(|e| !e.is_empty())
-        .collect()
+
+    let mut guard = SUMMARY_CACHE.lock_unpoisoned();
+    guard.insert(root.to_path_buf(), (fp, fresh.clone()));
+    fresh
 }
 
-/// 检测外部 drift：返回 Some(error) 当磁盘内容不能干净 round-trip 或单条超限。
-/// 命中 drift 直接拒绝写入 + log。
-fn detect_drift(path: &std::path::Path) -> Option<String> {
-    if !path.exists() {
+/// 同步读取用于注入系统提示词的 `## Memory` 检索引导块（受 `memory_enabled` 控制，仅注入 `memory_summary.md` 索引）。
+pub fn snapshot_for_prompt(core: &Core) -> Option<String> {
+    let settings = crate::services::settings::load_settings(core).ok()?;
+    if !settings.memory_enabled {
         return None;
     }
-    let raw = fs::read_to_string(path).ok()?;
-    if raw.trim().is_empty() {
-        return None;
-    }
-    let parsed: Vec<String> = raw
-        .split(ENTRY_DELIMITER)
-        .map(|e| e.trim().to_string())
-        .filter(|e| !e.is_empty())
-        .collect();
-    let roundtrip = parsed.join(ENTRY_DELIMITER);
-    if raw.trim() != roundtrip {
-        return Some(
-            "drift detected: file content doesn't round-trip (external edit suspected). Rewrite as §-delimited entries."
-                .to_string(),
-        );
-    }
-    let max_entry_len = parsed.iter().map(|e| e.chars().count()).max().unwrap_or(0);
-    if max_entry_len > MEMORY_CHAR_LIMIT {
-        return Some(format!(
-            "drift detected: single entry ({} chars) exceeds memory limit ({} chars). External append suspected.",
-            max_entry_len, MEMORY_CHAR_LIMIT
+    let version = MemoryPipelineVersion::parse(&settings.memory_version);
+    let root = memory_root(core);
+    let summary = read_cached_summary(&root);
+    build_read_path_instructions(&root, version, summary.as_deref())
+}
+
+/// 强制校验 Phase 2 隔离整理智能体 (`mem-consolidate:*`) 的工具调用路径严格落于 `<memory_root>` 且禁止触碰 `.git`。
+pub fn enforce_consolidation_path_jail(
+    core: &Core,
+    tool_name: &str,
+    input: &Value,
+) -> Result<(), String> {
+    if !CONSOLIDATE_ALLOWED_TOOLS.contains(&tool_name) {
+        return Err(format!(
+            "Tool '{}' is forbidden in memory consolidation context",
+            tool_name
         ));
     }
-    None
-}
 
-/// 加载时对每条 entry 做 threat scan，命中则在 snapshot 中替换为 [BLOCKED: ...] 占位符。
-/// 原始 entry 保留在 live state，让用户能看到并删除投毒内容。
-fn sanitize_for_snapshot(entries: &[String]) -> Vec<String> {
-    entries
-        .iter()
-        .map(|e| {
-            if e.is_empty() || e.starts_with("[BLOCKED:") {
-                return e.clone();
+    let root = memory_root(core);
+    std::fs::create_dir_all(&root)
+        .map_err(|e| format!("failed to prepare memory root: {}", e))?;
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+
+    match tool_name {
+        "Read" | "Write" | "Edit" | "MultiEdit" => {
+            let raw_path = input
+                .get("file_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("Tool '{}' requires file_path inside memory_root", tool_name))?;
+            verify_target_inside_memory_root(&canonical_root, raw_path, false)?;
+        }
+        "Grep" | "Glob" => {
+            if let Some(raw_path) = input.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                verify_target_inside_memory_root(&canonical_root, raw_path, true)?;
             }
-            let findings = threat_patterns::scan_for_threats(e, "strict");
-            if findings.is_empty() {
-                e.clone()
-            } else {
-                tracing::warn!("memory entry blocked at load: {}", findings.join(", "));
-                format!(
-                    "[BLOCKED: MEMORY.md entry contained threat pattern(s): {}. Removed from system prompt; use memory(action=remove) to delete the original.]",
-                    findings.join(", ")
-                )
+        }
+        "apply_patch" => {
+            let patch_str = input
+                .get("patch")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "apply_patch requires patch string".to_string())?;
+            let parsed = crate::agent::tools::apply_patch::parser::parse_patch(patch_str)
+                .map_err(|e| format!("invalid patch in consolidation: {}", e))?;
+            for hunk in &parsed.hunks {
+                let p = hunk.path().to_string_lossy();
+                verify_target_inside_memory_root(&canonical_root, &p, true)?;
+                if let crate::agent::tools::apply_patch::parser::Hunk::UpdateFile {
+                    move_path: Some(mp),
+                    ..
+                } = hunk
+                {
+                    let mp_str = mp.to_string_lossy();
+                    verify_target_inside_memory_root(&canonical_root, &mp_str, true)?;
+                }
             }
-        })
-        .collect()
-}
-
-/// 渲染 system prompt 块：分隔线 + header（含 usage 百分比）+ 内容。
-fn render_snapshot_block(entries: &[String]) -> String {
-    if entries.is_empty() {
-        return String::new();
-    }
-    let content = entries.join(ENTRY_DELIMITER);
-    let current = content.chars().count();
-    let pct = std::cmp::min(100, current * 100 / MEMORY_CHAR_LIMIT);
-    let separator = "═".repeat(46);
-    format!(
-        "{}\nMEMORY (your personal notes) [{}% — {}/{} chars]\n{}\n{}",
-        separator, pct, current, MEMORY_CHAR_LIMIT, separator, content
-    )
-}
-
-/// 按当前 entries 重建 snapshot（threat scan + 渲染）。
-fn rebuild_snapshot(entries: &[String]) -> String {
-    let sanitized = sanitize_for_snapshot(entries);
-    render_snapshot_block(&sanitized)
-}
-
-/// 首次访问时懒加载 MemoryStore。后续调用直接返回。
-fn ensure_loaded(core: &Core) -> Result<(), String> {
-    let mut guard = STORE.lock_unpoisoned();
-    if guard.is_some() {
-        return Ok(());
+        }
+        _ => {}
     }
 
-    let path = memory_file_path(core)?;
-    let mut entries = read_entries_from_file(&path);
-    // 去重保序
-    let mut seen = HashSet::new();
-    entries.retain(|e| seen.insert(e.clone()));
-
-    let snapshot = rebuild_snapshot(&entries);
-
-    *guard = Some(MemoryStore { entries, snapshot });
     Ok(())
 }
 
-/// 获取当前 snapshot 字符串（用于 system prompt 注入）。
-/// 每次注入前从磁盘 reload（格式合法时），用户手动编辑 MEMORY.md 即时生效；
-/// 检测到 drift 时保留内存态，等文件被修复。空 snapshot 返回 None。
-pub fn snapshot(core: &Core) -> Option<String> {
-    ensure_loaded(core).ok()?;
+fn verify_target_inside_memory_root(
+    canonical_root: &Path,
+    raw_path: &str,
+    allow_relative: bool,
+) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("memory path cannot be empty".to_string());
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err("UNC paths are forbidden in memory consolidation".to_string());
+    }
+
+    let candidate = PathBuf::from(trimmed);
+    let resolved_input = if candidate.is_absolute() {
+        candidate
+    } else if allow_relative {
+        canonical_root.join(candidate)
+    } else {
+        return Err(format!("path '{}' must be an absolute path inside {}", raw_path, canonical_root.display()));
+    };
+
+    if resolved_input
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
     {
-        let mut guard = STORE.lock_unpoisoned();
-        if let (Some(store), Ok(path)) = (guard.as_mut(), memory_file_path(core)) {
-            if detect_drift(&path).is_none() {
-                let mut entries = read_entries_from_file(&path);
-                let mut seen = HashSet::new();
-                entries.retain(|e| seen.insert(e.clone()));
-                store.entries = entries;
-                store.snapshot = rebuild_snapshot(&store.entries);
+        return Err(format!("path '{}' must not contain '..' components", raw_path));
+    }
+
+    // 禁止读写 `.git` 及 `.nova-memory-*` 内部管理文件（允许读取 `workspace_diff.md`）
+    for comp in resolved_input.components() {
+        if let Component::Normal(name) = comp {
+            let s = name.to_string_lossy();
+            if s == ".git" || s.starts_with(".nova-memory-") {
+                return Err(format!("access to hidden internal path '{}' is forbidden", raw_path));
             }
         }
     }
-    let guard = STORE.lock_unpoisoned();
-    guard.as_ref().and_then(|s| {
-        if s.snapshot.is_empty() {
-            None
-        } else {
-            Some(s.snapshot.clone())
+
+    let check_path = if resolved_input.exists() {
+        let meta = std::fs::symlink_metadata(&resolved_input)
+            .map_err(|e| format!("stat '{}' failed: {}", raw_path, e))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlinks are forbidden in memory store: {}", raw_path));
         }
+        resolved_input
+            .canonicalize()
+            .unwrap_or(resolved_input)
+    } else {
+        let mut cur: &Path = &resolved_input;
+        while !cur.exists() {
+            cur = cur
+                .parent()
+                .ok_or_else(|| format!("cannot resolve parent of '{}'", raw_path))?;
+        }
+        let canon_ancestor = cur
+            .canonicalize()
+            .map_err(|e| format!("canonicalize '{}' failed: {}", cur.display(), e))?;
+        let suffix = resolved_input.strip_prefix(cur).unwrap_or(Path::new(""));
+        canon_ancestor.join(suffix)
+    };
+
+    if !canonical_starts_with(&check_path, canonical_root) {
+        return Err(format!(
+            "memory consolidation jail blocked path outside {}: {}",
+            canonical_root.display(),
+            raw_path
+        ));
+    }
+    Ok(())
+}
+
+/// 在真实根会话激活/完成时异步节流触发双阶段后台记忆流水线，绝不阻塞当前对话响应。
+pub fn spawn_background_memory_sync(core: &Core, active_conversation_id: Option<String>) {
+    let Ok(settings) = crate::services::settings::load_settings(core) else {
+        return;
+    };
+    if !settings.memory_enabled {
+        return;
+    }
+    let profile = settings.active_provider_profile();
+    if profile.model.trim().is_empty() || profile.base_url.trim().is_empty() {
+        return;
+    }
+
+    let root = memory_root(core);
+    {
+        let mut guard = BG_DEBOUNCE.lock_unpoisoned();
+        let now = Instant::now();
+        if let Some(last) = guard.get(&root) {
+            if now.duration_since(*last) < Duration::from_secs(BACKGROUND_DEBOUNCE_SECS) {
+                return;
+            }
+        }
+        guard.insert(root, now);
+    }
+
+    let core_clone = core.clone();
+    tokio::spawn(async move {
+        let mut skip_ids = crate::agent::session_runtime::active_conversation_ids();
+        if let Some(cid) = active_conversation_id {
+            skip_ids.insert(cid);
+        }
+        if let Err(err) = run_pipeline_internal(&core_clone, false, &skip_ids).await {
+            tracing::debug!(error = %err, "background memory sync ended with error");
+        }
+    });
+}
+
+async fn run_pipeline_internal(
+    core: &Core,
+    force: bool,
+    skip_ids: &HashSet<String>,
+) -> Result<MemoryConsolidationOutcome, String> {
+    let settings = crate::services::settings::load_settings(core)?;
+    if !settings.memory_enabled && !force {
+        return Ok(MemoryConsolidationOutcome {
+            triggered: false,
+            skipped_reason: Some("disabled".to_string()),
+            stage1_processed: 0,
+            phase2_ran: false,
+            error: None,
+        });
+    }
+
+    let profile = settings.active_provider_profile();
+    if profile.model.trim().is_empty() || profile.base_url.trim().is_empty() {
+        return Ok(MemoryConsolidationOutcome {
+            triggered: false,
+            skipped_reason: Some("provider_not_configured".to_string()),
+            stage1_processed: 0,
+            phase2_ran: false,
+            error: None,
+        });
+    }
+
+    let pool = history_pool(core).await?;
+    let root = memory_root(core);
+    let version = MemoryPipelineVersion::parse(&settings.memory_version);
+    let model_override = settings.memory_model.as_deref();
+
+    let stage1_processed =
+        run_stage_one_batch(core, &pool, version, model_override, skip_ids).await?;
+
+    let mut phase2_ran = false;
+    let mut skipped_reason = None;
+    let mut err_msg = None;
+
+    match run_phase2_consolidation(core, &pool, &root, version, force).await {
+        Ok(Phase2Outcome::Executed) => {
+            phase2_ran = true;
+            invalidate_summary_cache(&root);
+        }
+        Ok(Phase2Outcome::Skipped(reason)) => {
+            skipped_reason = Some(reason.to_string());
+        }
+        Err(err) => {
+            err_msg = Some(err);
+        }
+    }
+
+    Ok(MemoryConsolidationOutcome {
+        triggered: true,
+        skipped_reason,
+        stage1_processed,
+        phase2_ran,
+        error: err_msg,
     })
 }
 
-// ── 新 tool-facing API：memory_add/replace/remove ──────────────────────────
-// 给 remember_global_memory 工具调用。
-
-pub async fn memory_add(core: &Core, content: &str) -> Result<(), String> {
-    ensure_loaded(core)?;
-    let path = memory_file_path(core)?;
-    mutate(core, &path, |store| store.add(content))
+/// 手动/显式触发记忆抽取与全局整理（`force = true` 绕过 6 小时冷却期）。
+pub async fn trigger_memory_consolidation(
+    core: &Core,
+    force: bool,
+) -> Result<MemoryConsolidationOutcome, String> {
+    let skip_ids = crate::agent::session_runtime::active_conversation_ids();
+    run_pipeline_internal(core, force, &skip_ids).await
 }
 
-pub async fn memory_replace(
+/// 记录助手输出末尾 `<nova-mem-citation>` 引用涉及的会话热度（异步安全写入）。
+pub async fn record_assistant_citations(core: &Core, assistant_text: &str) {
+    let parsed = citations::parse_memory_citations(assistant_text);
+    if parsed.rollout_ids.is_empty() {
+        return;
+    }
+    let Ok(pool) = history_pool(core).await else {
+        return;
+    };
+    if let Err(err) = record_stage1_output_usage(&pool, &parsed.rollout_ids).await {
+        tracing::warn!(error = %err, "failed recording stage1 memory citation usage");
+    }
+}
+
+pub async fn add_ad_hoc_note_and_mark_dirty(
     core: &Core,
-    old_text: &str,
-    new_content: &str,
-) -> Result<(), String> {
-    ensure_loaded(core)?;
-    let path = memory_file_path(core)?;
-    mutate(core, &path, |store| store.replace(old_text, new_content))
+    title: Option<&str>,
+    note: &str,
+    tags: Option<&[String]>,
+) -> Result<AddAdHocNoteOutput, String> {
+    let root = memory_root(core);
+    let backend = LocalMemoriesBackend::from_root(&root);
+    let out = backend.add_ad_hoc_note(title, note, tags)?;
+    if let Ok(pool) = history_pool(core).await {
+        let _ = mark_global_consolidation_dirty(&pool).await;
+    }
+    Ok(out)
+}
+
+pub async fn delete_ad_hoc_note(core: &Core, relative_path: &str) -> Result<(), String> {
+    let root = memory_root(core);
+    let backend = LocalMemoriesBackend::from_root(&root);
+    backend.delete_ad_hoc_note(relative_path)?;
+    if let Ok(pool) = history_pool(core).await {
+        let _ = mark_global_consolidation_dirty(&pool).await;
+    }
+    Ok(())
+}
+
+pub async fn read_memory_file(core: &Core, relative_path: &str) -> Result<String, String> {
+    let root = memory_root(core);
+    let backend = LocalMemoriesBackend::from_root(&root);
+    let out = backend.read(relative_path, None, None, None)?;
+    Ok(out.content)
+}
+
+pub async fn get_memory_overview(core: &Core) -> Result<MemoryOverview, String> {
+    let settings = crate::services::settings::load_settings(core)?;
+    let root = memory_root(core);
+    let backend = LocalMemoriesBackend::from_root(&root);
+    let pool = history_pool(core).await?;
+
+    let memory_summary = read_non_empty(&root.join(MEMORY_SUMMARY_FILE));
+    let summary_bytes = memory_summary
+        .as_ref()
+        .map(|s| u32::try_from(s.len()).unwrap_or(u32::MAX))
+        .unwrap_or(0);
+    let memory_doc = read_non_empty(&root.join(MEMORY_MD_FILE));
+    let raw_memories_doc = read_non_empty(&root.join(RAW_MEMORIES_FILE));
+    let ad_hoc_notes = backend.list_ad_hoc_notes()?;
+    let skills = backend.list_skill_names();
+
+    let rows = list_stage1_outputs_for_overview(&pool).await?;
+    let rollout_summaries = rows
+        .into_iter()
+        .map(|row| {
+            let expected_name = workspace::rollout_summary_filename(&row);
+            let rel = format!("{}/{}", ROLLOUT_SUMMARIES_DIR, expected_name);
+            let relative_path = if root.join(&rel).is_file() {
+                Some(rel)
+            } else {
+                None
+            };
+            let preview: String = row.rollout_summary.chars().take(240).collect();
+            MemoryRolloutSummaryItem {
+                conversation_id: row.conversation_id,
+                relative_path,
+                rollout_slug: row.rollout_slug,
+                source_updated_at: row.source_updated_at,
+                generated_at: row.generated_at,
+                selected_for_phase2: row.selected_for_phase2,
+                usage_count: row.usage_count,
+                last_usage: row.last_usage,
+                summary_preview: preview,
+            }
+        })
+        .collect();
+
+    let db_stats = get_memory_db_stats(&pool, &root, PHASE2_SUCCESS_COOLDOWN_SECONDS).await?;
+    let stats = MemoryPipelineStats {
+        stage1_completed_count: db_stats.completed_count,
+        stage1_pending_count: db_stats.pending_count,
+        stage1_running_count: db_stats.running_count,
+        stage1_error_count: db_stats.error_count,
+        phase2_running: db_stats.phase2_running,
+        last_consolidation_at: db_stats.last_consolidation_at,
+        last_consolidation_error: db_stats.last_consolidation_error,
+        last_completed_watermark: db_stats.last_completed_watermark,
+        cooldown_remaining_secs: db_stats.cooldown_remaining_secs,
+    };
+
+    Ok(MemoryOverview {
+        enabled: settings.memory_enabled,
+        version: settings.memory_version,
+        memory_root: root.display().to_string(),
+        memory_summary,
+        memory_doc,
+        raw_memories_doc,
+        summary_bytes,
+        ad_hoc_notes,
+        rollout_summaries,
+        skills,
+        stats,
+    })
+}
+
+fn read_non_empty(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+// ── 向后保留的简化清单/增删/清空 API（供 /memory 浮层与 TUI /memory 调用） ──────────
+
+pub async fn memory_list(core: &Core) -> Result<Vec<String>, String> {
+    let root = memory_root(core);
+    let backend = LocalMemoriesBackend::from_root(&root);
+    let mut items = Vec::new();
+
+    if let Some(summary) = read_non_empty(&root.join(MEMORY_SUMMARY_FILE)) {
+        for line in summary.lines() {
+            let trimmed = line.trim();
+            if let Some(bullet) = trimmed.strip_prefix("- ") {
+                let clean = bullet.trim();
+                if !clean.is_empty() && !clean.starts_with("rollout_summaries/") {
+                    items.push(clean.to_string());
+                }
+            }
+        }
+    }
+
+    if let Ok(notes) = backend.list_ad_hoc_notes() {
+        for note in notes {
+            let label = if note.preview.is_empty() {
+                format!("[便签] {}", note.title)
+            } else {
+                format!("[便签] {} — {}", note.title, note.preview)
+            };
+            items.push(label);
+        }
+    }
+
+    Ok(items)
+}
+
+pub async fn memory_add(core: &Core, content: &str) -> Result<(), String> {
+    let _ = add_ad_hoc_note_and_mark_dirty(core, None, content, None).await?;
+    Ok(())
 }
 
 pub async fn memory_remove(core: &Core, old_text: &str) -> Result<(), String> {
-    ensure_loaded(core)?;
-    let path = memory_file_path(core)?;
-    mutate(core, &path, |store| store.remove(old_text))
-}
-
-/// 在 Mutex 守卫下执行 mutate：reload from disk → drift 检测 → op → save。
-fn mutate<F: FnOnce(&mut MemoryStore) -> Result<(), String>>(
-    core: &Core,
-    memory_file: &std::path::Path,
-    op: F,
-) -> Result<(), String> {
-    let mut guard = STORE.lock_unpoisoned();
-    let store = guard
-        .as_mut()
-        .ok_or_else(|| "memory store not loaded".to_string())?;
-
-    // 写入前 reload from disk + drift 检测
-    if let Some(err) = detect_drift(memory_file) {
-        return Err(err);
+    let trimmed = old_text.trim();
+    if trimmed.is_empty() {
+        return Err("memory_remove text cannot be empty".to_string());
     }
-    store.entries = read_entries_from_file(memory_file);
-
-    // dedupe 保序（防止外部写入引入重复）
-    let mut seen = HashSet::new();
-    store.entries.retain(|e| seen.insert(e.clone()));
-
-    let _ = core; // 保留参数签名一致
-    op(store)?;
-    store.save_to_disk(memory_file)?;
-    // 落盘成功后同步重建 snapshot，否则被删除的记忆会继续注入新对话的 system prompt。
-    store.snapshot = rebuild_snapshot(&store.entries);
+    if trimmed.starts_with("extensions/ad_hoc/notes/") {
+        return delete_ad_hoc_note(core, trimmed).await;
+    }
+    let _ = add_ad_hoc_note_and_mark_dirty(
+        core,
+        Some("Forget Request"),
+        &format!("Forget / remove from global memory: {}", trimmed),
+        Some(&["forget".to_string()]),
+    )
+    .await?;
     Ok(())
-}
-
-// ── 前端管理 API：list/clear ─────────────────────────────────────────────
-// add/replace/remove 复用上方 tool-facing API（memory_add/replace/remove）。
-// 前端按 content 子串标识 entry（已去重，子串唯一即可命中）。
-
-pub async fn memory_list(core: &Core) -> Result<Vec<String>, String> {
-    ensure_loaded(core)?;
-    let guard = STORE.lock_unpoisoned();
-    Ok(guard
-        .as_ref()
-        .ok_or_else(|| "memory store not loaded".to_string())?
-        .entries
-        .clone())
 }
 
 pub async fn memory_clear(core: &Core) -> Result<(), String> {
-    ensure_loaded(core)?;
-    let path = memory_file_path(core)?;
-    let mut guard = STORE.lock_unpoisoned();
-    let store = guard
-        .as_mut()
-        .ok_or_else(|| "memory store not loaded".to_string())?;
-    store.entries.clear();
-    store.save_to_disk(&path)?;
-    // 清空后 snapshot 同步置空，避免已清空的记忆继续注入。
-    store.snapshot = rebuild_snapshot(&store.entries);
+    let root = memory_root(core);
+    if root.exists() {
+        for entry in std::fs::read_dir(&root).map_err(|e| e.to_string())?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    if root.join(WORKSPACE_DIFF_FILE).exists() {
+        let _ = std::fs::remove_file(root.join(WORKSPACE_DIFF_FILE));
+    }
+    invalidate_summary_cache(&root);
+
+    let pool = history_pool(core).await?;
+    clear_all_memory_db_state(&pool, &root).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CoreConfig;
+    use serde_json::json;
+
+    #[test]
+    fn path_jail_allows_memory_root_and_blocks_escapes_and_git() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(CoreConfig::new(dir.path().to_path_buf()), 32);
+        let root = memory_root(&core);
+        std::fs::create_dir_all(&root).expect("mkdir");
+
+        let ok_write = json!({
+            "file_path": root.join("memory_summary.md").display().to_string(),
+            "content": "v1"
+        });
+        enforce_consolidation_path_jail(&core, "Write", &ok_write).expect("allowed inside root");
+
+        let escape_write = json!({
+            "file_path": dir.path().join("settings.json").display().to_string(),
+            "content": "hacked"
+        });
+        assert!(enforce_consolidation_path_jail(&core, "Write", &escape_write).is_err());
+
+        let git_write = json!({
+            "file_path": root.join(".git").join("config").display().to_string(),
+            "content": "evil"
+        });
+        assert!(enforce_consolidation_path_jail(&core, "Write", &git_write).is_err());
+
+        let banned_tool = json!({ "command": "whoami" });
+        assert!(enforce_consolidation_path_jail(&core, "ExecCommand", &banned_tool).is_err());
+    }
 }

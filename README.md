@@ -40,8 +40,9 @@ Nova 专为实现高可控性的 AI 自动化、人工审批干预及端到端�
 | 🪝 **生命周期钩子** | 覆盖 `pre_tool_use`、`post_tool_use`、`subagent_start` 等 12 个生命周期切入点，支持注入上下文消息、阻断流程或重定向执行。 |
 | 🌐 **内置 Nova Browser** | 原生 WebView2 自动化窗口，支持 URL 导航、页面渲染快照、元素标注、文本输入与点击交互。 |
 | ⏰ **Cron 定时自动化** | 基于 `croner` 的 5 字段标准 Cron 自动化任务调度，支持会话级与持久化任务，配备可视化时间选择器。 |
-| 🧠 **本地持久化记忆** | 分离 `preference`（偏好）、`rule`（规则）与 `fact`（事实），跨会话检索与自动冲突去重，基于 SQLite 长期存储。 |
+| 🧠 **两阶段结构化记忆** | 阶段 1 并发抽取空闲会话（最多 5,000 条）+ 阶段 2 全局单例每日整理（24 小时冷却，无新增自动跳过且零 Token 消耗）；支持 V2/V1 模式、隔离沙箱整理、引用加权检索与密钥脱敏。 |
 | 🔐 **本地凭证加密** | 用户 API Key 统一经由 AES-256-GCM 本地加密保存，解密主密钥仅存于本机受保护目录。 |
+| 📁 **工作区项目分组** | 侧边栏支持按项目文件夹分组管理会话、内置项目创建/设置/删除弹窗，兼容多工作区独立上下文持久化。 |
 
 ---
 
@@ -138,13 +139,13 @@ Nova/
 │   ├── nova-protocol/            # 核心通信协议契约（ts-rs 强类型导出与共享 RPC 契约）
 │   ├── nova-core/                # Headless Agent 核心引擎（完全无 GUI 依赖）
 │   │   ├── src/agent/            #   执行引擎、会话状态机、工具系统
-│   │   │   ├── capabilities/     #   MCP 适配、记忆系统、技能动态加载、上下文紧凑
+│   │   │   ├── capabilities/     #   MCP 适配、两阶段结构化记忆 (memory_dir)、技能动态加载、上下文紧凑
 │   │   │   ├── lifecycle/        #   生命周期拦截钩子系统 (Hooks)
 │   │   │   ├── orchestration/    #   多智能体协作看板 (Board) 与子智能体编排
 │   │   │   ├── permissions/      #   tree-sitter-bash AST 静态命令分析与审批规则
 │   │   │   ├── sandbox/          #   Windows 受限令牌沙箱与 Linux Bubblewrap 驱动
-│   │   │   ├── session/          #   SQLite 会话持久化、事件投影与历史记录
-│   │   │   └── tools/            #   26+ 核心内置工具 (apply_patch, grep, exec 等)
+│   │   │   ├── session/          #   SQLite 会话/项目分组持久化、事件投影与历史记录
+│   │   │   └── tools/            #   内置工具套件 (apply_patch, grep, unified_exec, memory_tools 等)
 │   │   ├── src/api/              #   引擎公开外部调用接口 (Settings, Shell, MCP, Cron 等)
 │   │   ├── src/provider/         #   多模型 Provider 适配器 (Claude, OpenAI, Responses)
 │   │   └── src/services/         #   常驻后台服务 (UnifiedExec, Cron 调度, GitOps)
@@ -163,6 +164,8 @@ Nova/
 │   ├── features/                 #   特性模块（Nova Browser 浏览器自动化、会话控制）
 │   ├── stores/                   #   Pinia 状态存储 (agentSession 等)
 │   └── lib/                      #   TypeScript 协议绑定、Markdown/KaTeX 渲染工具
+├── docs/
+│   └── plans/                    # 阶段性架构规划与调研归档（如二期 SSH 远程工作区方案）
 ├── scripts/                      # 契约生成与自动化构建脚本 (check-contract / gen-bindings / sync-cli)
 └── .github/                      # CI/CD 自动化流水线
     └── workflows/
@@ -236,7 +239,7 @@ Nova/
 - **终端执行**: `unified_exec_tool` (受控 PTY 统一终端命令执行与会话复用)
 - **网络与浏览器**: `web_search_tool`, `web_fetch_tool`, `browser_tool` (Nova Browser 原生操作)
 - **流程与多智能体**: `ask_user_question_tool`, `write_plan_tool`, `todo_write_tool`, `spawn_agent_tool`, `board_tool`
-- **MCP 与技能**: `mcp_auth_tool`, `list_mcp_resources_tool`, `read_mcp_resource_tool`, `skill_tool`
+- **记忆、MCP 与技能**: `memory_tools` (`memory_list`, `memory_read`, `memory_search`, `memory_add_ad_hoc_note`), `mcp_auth_tool`, `list_mcp_resources_tool`, `read_mcp_resource_tool`, `skill_tool`
 
 ### 4. 现代 MCP 协议栈 (`crates/nova-core/src/agent/capabilities/mcp/`)
 
@@ -244,6 +247,14 @@ Nova/
 - 支持 **stdio**, **SSE (Server-Sent Events)** 与 **Streamable HTTP** 三种通信连接。
 - 支持 MCP 服务端能力动态协商与客户端取消信号即时传播。
 - 内置 **OAuth 2.1** 认证流程及用户交互输入拉取（Elicitation）。
+
+### 5. 两阶段结构化记忆系统 (`crates/nova-core/src/agent/capabilities/memory_dir/`)
+
+采用异步后台抽取与按需检索相结合的结构化记忆架构，数据落盘于全局记忆目录及 SQLite（`stage1_outputs`、`memory_jobs`、`consolidation_progress`）：
+- **阶段 1（并发会话抽取）**：自动扫描最近空闲会话（上限 `5,000` 条、最近 `30` 天、`8` 路并发），按上下文窗口 `70%` 预算截取并脱敏会话记录，抽取结构化摘要后持久化。
+- **阶段 2（全局每日整理）**：采用分布式/防重入租约与 `90` 秒心跳，默认 **24 小时**成功冷却期；若无新增或变更内容则自动跳过且不消耗任何 LLM Token，也可在 **设置 → 记忆** 或通过 `/memory consolidate` 手动触发。
+- **V2 / V1 双模式与随手记**：默认 **V2**（索引摘要 `memory_summary.md` + `rollout_summaries/` 分片文件，系统提示词按 Token/字节上限截断注入），可按需切换至 **V1**（`raw_memories.md`、`MEMORY.md` 与 `skills/`），并支持随手记 (`extensions/ad_hoc/notes`) 与独立的记忆模型 (`memory_model`) 配置。
+- **隔离沙箱与引用闭环**：整理任务在专用虚拟会话 `mem-consolidate:<uuid>` 中运行，路径严格锁定在全局记忆目录内（拒绝 `.git`、符号链接与路径逃逸），并执行 `redact_secrets` 密钥脱敏与严格威胁扫描；模型回复中的 `<nova-mem-citation>` 标签会在流式输出阶段自动过滤隐藏，同时回写引用频次用于阶段 2 Top-200 候选排序。
 
 ---
 

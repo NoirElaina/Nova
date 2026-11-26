@@ -32,7 +32,7 @@ pub fn derive_title_from_message(content: &str) -> String {
     }
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 3;
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
 
 fn history_db_path(core: &Core) -> PathBuf {
     core.config().data_dir().join("history.db")
@@ -375,6 +375,81 @@ async fn run_migrations(pool: &SqlitePool, db_path: &Path) -> Result<(), String>
             .map_err(|e| e.to_string())?;
     }
 
+    if current_version < 4 {
+        if !has_table_column(&mut tx, "conversations", "memory_mode").await? {
+            sqlx::query("ALTER TABLE conversations ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'enabled'")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS stage1_outputs (
+                conversation_id TEXT PRIMARY KEY,
+                source_updated_at INTEGER NOT NULL,
+                raw_memory TEXT NOT NULL DEFAULT '',
+                rollout_summary TEXT NOT NULL,
+                rollout_slug TEXT,
+                generated_at INTEGER NOT NULL,
+                selected_for_phase2 INTEGER NOT NULL DEFAULT 0,
+                selected_for_phase2_source_updated_at INTEGER,
+                last_usage INTEGER,
+                usage_count INTEGER,
+                FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_stage1_outputs_generated_at
+                ON stage1_outputs(generated_at DESC, conversation_id DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_stage1_outputs_usage
+                ON stage1_outputs(usage_count DESC, last_usage DESC, source_updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS memory_jobs (
+                kind TEXT NOT NULL,
+                job_key TEXT NOT NULL,
+                status TEXT NOT NULL,
+                worker_id TEXT,
+                ownership_token TEXT,
+                started_at INTEGER,
+                lease_until INTEGER,
+                retry_at INTEGER,
+                retry_remaining INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                last_watermark INTEGER,
+                last_success_watermark INTEGER,
+                PRIMARY KEY (kind, job_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_memory_jobs_status
+                ON memory_jobs(kind, status, retry_at, lease_until);
+
+            CREATE TABLE IF NOT EXISTS consolidation_progress (
+                memory_root TEXT PRIMARY KEY,
+                last_completed_watermark INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        sqlx::query(
+            "INSERT INTO schema_migrations (version, name, applied_at)
+             VALUES (4, '004_structured_memory_pipeline', ?)
+             ON CONFLICT(version) DO NOTHING",
+        )
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        sqlx::query("PRAGMA user_version = 4")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -630,6 +705,9 @@ pub async fn create_conversation(
 
     // 写入进程内缓存，供同步热路径读取。
     crate::services::workspace::cache_conversation_workspace(&id, &ws_path);
+
+    // 新建会话时异步扫描历史空闲会话抽取摘要，并在满足每日整理条件时触发知识巩固。
+    crate::agent::capabilities::memory_dir::spawn_background_memory_sync(core, None);
 
     Ok(ConversationMeta {
         id,
@@ -1030,6 +1108,16 @@ pub async fn clear_history(core: &Core, conversation_id: Option<String>) -> Resu
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM stage1_outputs WHERE conversation_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM memory_jobs WHERE kind = 'memory_stage1_global' AND job_key = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         sqlx::query("UPDATE token_usage_log SET conversation_id = NULL WHERE conversation_id = ?")
             .bind(&id)
             .execute(&mut *tx)
@@ -1050,6 +1138,10 @@ pub async fn clear_history(core: &Core, conversation_id: Option<String>) -> Resu
             .await
             .map_err(|e| e.to_string())?;
         sqlx::query("DELETE FROM conversations")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM memory_jobs WHERE kind = 'memory_stage1_global'")
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
@@ -1128,6 +1220,12 @@ pub async fn delete_conversation(core: &Core, conversation_id: &str) -> Result<(
         .await
         .map_err(|e| e.to_string())?;
 
+    sqlx::query("DELETE FROM memory_jobs WHERE kind = 'memory_stage1_global' AND job_key = ?")
+        .bind(conversation_id)
+        .execute(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
     crate::agent::capabilities::session_files::delete_all_session_files(core, conversation_id)?;
     let _ = crate::agent::capabilities::plan_files::delete_conversation_plan(core, Some(conversation_id));
     crate::services::unified_exec::close_conversation(Some(conversation_id)).await;
@@ -1169,7 +1267,7 @@ mod tests {
 
         assert_eq!(user_version, LATEST_SCHEMA_VERSION);
         assert_eq!(foreign_keys, 1);
-        assert_eq!(migration_versions, vec![1, 2, 3]);
+        assert_eq!(migration_versions, vec![1, 2, 3, 4]);
 
         close_history_pool(&core).await;
     }

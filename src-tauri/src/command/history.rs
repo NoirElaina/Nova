@@ -109,6 +109,30 @@ pub async fn clear_memory_entries() -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn get_memory_overview() -> Result<nova_protocol::misc::MemoryOverview, String> {
+    crate::daemon::invoke("get_memory_overview", serde_json::json!({})).await
+        .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub async fn trigger_memory_consolidation(force: bool) -> Result<nova_protocol::misc::MemoryConsolidationOutcome, String> {
+    crate::daemon::invoke("trigger_memory_consolidation", serde_json::json!({"force": force})).await
+        .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub async fn read_memory_file(relative_path: String) -> Result<String, String> {
+    crate::daemon::invoke("read_memory_file", serde_json::json!({"relativePath": relative_path})).await
+        .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub async fn delete_memory_note(relative_path: String) -> Result<(), String> {
+    crate::daemon::invoke("delete_memory_note", serde_json::json!({"relativePath": relative_path})).await
+        .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
 pub async fn manual_compact_conversation(conversation_id: String) -> Result<nova_protocol::misc::ManualCompactOutcome, String> {
     crate::daemon::invoke("manual_compact_conversation", serde_json::json!({"conversationId": conversation_id})).await
         .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))

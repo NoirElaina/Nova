@@ -78,6 +78,16 @@ pub fn workspace_root_for_conversation(
         return default_workspace_root(core);
     };
 
+    if crate::agent::capabilities::memory_dir::is_consolidation_conversation(Some(&conversation_id)) {
+        let root = crate::agent::capabilities::memory_dir::memory_root(core);
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("创建记忆根目录失败: {}", e))?;
+        let canonical = root
+            .canonicalize()
+            .map_err(|e| format!("无法解析记忆根目录: {}", e))?;
+        return Ok(PathBuf::from(display_path_string(&canonical)));
+    }
+
     let lookup_id = match conversation_id.split_once(":sub:") {
         Some((parent, _)) => parent,
         None => &conversation_id,

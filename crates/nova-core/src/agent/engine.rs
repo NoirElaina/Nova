@@ -49,6 +49,41 @@ fn extract_assistant_text(messages: &[Message]) -> String {
     text.trim().to_string()
 }
 
+/// 剥离消息体中的 `<nova-mem-citation>...</nova-mem-citation>` 块，保持聊天记录与下轮上下文干净。
+fn strip_memory_citations_in_messages(messages: &mut [Message]) {
+    for msg in messages.iter_mut() {
+        if msg.role != Role::Assistant {
+            continue;
+        }
+        match &mut msg.content {
+            Content::Text(t) => {
+                let stripped =
+                    crate::agent::capabilities::memory_dir::citations::strip_memory_citations(t);
+                if stripped != *t {
+                    *t = stripped;
+                }
+            }
+            Content::Blocks(blocks) => {
+                for block in blocks.iter_mut() {
+                    if let ContentBlock::Text { text } = block {
+                        let stripped =
+                            crate::agent::capabilities::memory_dir::citations::strip_memory_citations(
+                                text,
+                            );
+                        if stripped != *text {
+                            *text = stripped;
+                        }
+                    }
+                }
+                blocks.retain(|b| match b {
+                    ContentBlock::Text { text } => !text.trim().is_empty(),
+                    _ => true,
+                });
+            }
+        }
+    }
+}
+
 /// 现代化 Agent 核心引擎（Modern Cognitive Engine）
 /// 严格践行单真实信源（Single Source of Truth），实现完整的 ReAct 状态流转与即时自愈验证。
 pub struct AgentEngine {
@@ -211,20 +246,25 @@ impl AgentEngine {
             "Agent turn started"
         );
 
-        // 1. 发射 TurnStarted 与 AssemblingContext 领域事件
-        self.core.emit_agent(AgentDomainEvent::TurnStarted {
-                turn_id: turn_id.clone(),
-                conversation_id: conversation_id.to_string(),
-                timestamp,
-                trace_id: Some(trace_id.clone()),
-            },
-        );
-        self.core.emit_agent(AgentDomainEvent::StateChanged {
-                turn_id: turn_id.clone(),
-                state: CognitiveState::AssemblingContext,
-                trace_id: Some(trace_id.clone()),
-            },
-        );
+        let is_consolidation =
+            crate::agent::capabilities::memory_dir::is_consolidation_conversation(Some(conversation_id));
+
+        // 1. 发射 TurnStarted 与 AssemblingContext 领域事件（后台记忆整理会话静默运行）
+        if !is_consolidation {
+            self.core.emit_agent(AgentDomainEvent::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    conversation_id: conversation_id.to_string(),
+                    timestamp,
+                    trace_id: Some(trace_id.clone()),
+                },
+            );
+            self.core.emit_agent(AgentDomainEvent::StateChanged {
+                    turn_id: turn_id.clone(),
+                    state: CognitiveState::AssemblingContext,
+                    trace_id: Some(trace_id.clone()),
+                },
+            );
+        }
 
         // 2. 写入事件日志事实源（UserMessage & TurnStart）
         let user_msg = self.build_user_message(conversation_id, user_prompt, attachments.as_ref());
@@ -409,7 +449,7 @@ impl AgentEngine {
             );
 
             // 发起模型流式请求（支持 prompt_too_long 自愈重试，不向请求上下文重复注入运行中后台进程列表）
-            let provider_result = match client
+            let mut provider_result = match client
                 .send_request(
                     &self.core,
                     &current_messages,
@@ -539,7 +579,16 @@ impl AgentEngine {
                 },
             );
 
-            // 提取本轮模型生成的 assistant 纯文本
+            // 提取本轮模型生成的 assistant 纯文本；若含 `<nova-mem-citation>`，先记录引用热度再从气泡/历史中剥离
+            let raw_round_assistant_text = extract_assistant_text(&provider_result.messages);
+            if !is_consolidation && !raw_round_assistant_text.is_empty() {
+                crate::agent::capabilities::memory_dir::record_assistant_citations(
+                    &self.core,
+                    &raw_round_assistant_text,
+                )
+                .await;
+            }
+            strip_memory_citations_in_messages(&mut provider_result.messages);
             let round_assistant_text = extract_assistant_text(&provider_result.messages);
             if !round_assistant_text.is_empty() {
                 last_assistant_text = round_assistant_text.clone();
@@ -547,20 +596,27 @@ impl AgentEngine {
                 all_assistant_text.push('\n');
             }
 
-            // 统一记账到 token_usage_log 流水表（主代理与子代理一致）
+            // 统一记账到 token_usage_log 流水表（主代理、子代理与后台记忆整合一致）
             if let Ok(settings) = crate::services::settings::load_settings(&self.core) {
-                let model = settings.active_provider_profile().model;
+                let model = crate::provider::client::effective_model_for_conversation(
+                    &settings,
+                    Some(conversation_id),
+                );
                 let provider_name = settings.provider.clone();
                 let is_sub = crate::agent::orchestration::subagent::is_subagent_conversation(Some(conversation_id));
-                let actual_conv_id = if is_sub {
-                    crate::agent::orchestration::subagent::parent_conversation_id(conversation_id)
+                let (actual_conv_id, source) = if is_sub {
+                    (
+                        Some(crate::agent::orchestration::subagent::parent_conversation_id(conversation_id)),
+                        Some("subagent"),
+                    )
+                } else if is_consolidation {
+                    (None, Some("memory_consolidation"))
                 } else {
-                    conversation_id
+                    (Some(conversation_id), Some("agent"))
                 };
-                let source = if is_sub { Some("subagent") } else { Some("agent") };
                 let _ = crate::provider::token_usage_log::log_token_usage(
                     &self.core,
-                    Some(actual_conv_id),
+                    actual_conv_id,
                     &model,
                     Some(&provider_name),
                     input_tok,
@@ -783,33 +839,45 @@ impl AgentEngine {
         )
         .await;
 
-        if !crate::agent::orchestration::subagent::is_subagent_conversation(Some(conversation_id)) {
+        if !is_consolidation
+            && !crate::agent::orchestration::subagent::is_subagent_conversation(Some(conversation_id))
+        {
             let _ = crate::agent::session::history::refresh_conversation_activity(
                 &self.core,
                 conversation_id,
                 Some(user_prompt),
             )
             .await;
+
+            // 主会话回合收尾后后台节流触发记忆提取与每日整理（若无新内容或未过 24h 冷却会自动跳过）
+            if !crate::agent::orchestration::branch::is_branch_conversation(Some(conversation_id)) {
+                crate::agent::capabilities::memory_dir::spawn_background_memory_sync(
+                    &self.core,
+                    Some(conversation_id.to_string()),
+                );
+            }
         }
 
-        self.core.emit_agent(AgentDomainEvent::StateChanged {
-                turn_id: turn_id.clone(),
-                state: if cancel_token.is_cancelled() {
-                    CognitiveState::Idle
-                } else {
-                    CognitiveState::TurnComplete
+        if !is_consolidation {
+            self.core.emit_agent(AgentDomainEvent::StateChanged {
+                    turn_id: turn_id.clone(),
+                    state: if cancel_token.is_cancelled() {
+                        CognitiveState::Idle
+                    } else {
+                        CognitiveState::TurnComplete
+                    },
+                    trace_id: Some(trace_id.clone()),
                 },
-                trace_id: Some(trace_id.clone()),
-            },
-        );
+            );
 
-        self.core.emit_agent(AgentDomainEvent::TurnFinished {
-                turn_id: turn_id.clone(),
-                stop_reason: final_stop_reason.clone(),
-                total_tokens: total_turn_tokens,
-                trace_id: Some(trace_id.clone()),
-            },
-        );
+            self.core.emit_agent(AgentDomainEvent::TurnFinished {
+                    turn_id: turn_id.clone(),
+                    stop_reason: final_stop_reason.clone(),
+                    total_tokens: total_turn_tokens,
+                    trace_id: Some(trace_id.clone()),
+                },
+            );
+        }
 
         let deliverable = if !last_assistant_text.trim().is_empty() {
             last_assistant_text.trim().to_string()
@@ -842,19 +910,23 @@ impl AgentEngine {
             },
         )
         .await;
-        self.core.emit_agent(AgentDomainEvent::StateChanged {
-                turn_id: turn_id.to_string(),
-                state: CognitiveState::Failed,
-                trace_id: Some(trace_id.to_string()),
-            },
-        );
-        self.core.emit_agent(AgentDomainEvent::TurnError {
-                turn_id: turn_id.to_string(),
-                error: error.to_string(),
-                error_info: Some(error.to_nova_error_info()),
-                trace_id: Some(trace_id.to_string()),
-            },
-        );
+        if !crate::agent::capabilities::memory_dir::is_consolidation_conversation(Some(
+            conversation_id,
+        )) {
+            self.core.emit_agent(AgentDomainEvent::StateChanged {
+                    turn_id: turn_id.to_string(),
+                    state: CognitiveState::Failed,
+                    trace_id: Some(trace_id.to_string()),
+                },
+            );
+            self.core.emit_agent(AgentDomainEvent::TurnError {
+                    turn_id: turn_id.to_string(),
+                    error: error.to_string(),
+                    error_info: Some(error.to_nova_error_info()),
+                    trace_id: Some(trace_id.to_string()),
+                },
+            );
+        }
         Err(error)
     }
 }
